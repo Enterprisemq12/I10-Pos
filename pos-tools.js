@@ -1,35 +1,157 @@
 /**
  * I10-Pos Admin Tools Module (`pos-tools.js`)
  * Khusus akses ADMIN:
- *  1. CRUD Katalog Produk & Varian SKU (`upsertProduct`) + Sync Firebase (`syncAllToFirebase`)
- *  2. Restock Weighted Average HPP (`restockWeightedHpp`)
- *  3. Kalkulator Interaktif: HPP, Food Cost %, BEP (Unit & Rupiah), & Break-Even ROAS
- *  4. Upload Gambar Master QRIS Statis -> Decode `jsQR` -> Simpan `MASTER_QRIS_PAYLOAD` (`saveMasterConfig`)
+ *  1. Form Produk Adaptif + Auto-ID (FNB/FSH/JSA/DIG-YYMMDD-XXX) + Blok Pemilik Produk (Internal)
+ *  2. Restock Weighted Average HPP (`restockWeightedHpp`) dengan input Rupiah kursor-aman
+ *  3. Kalkulator Rincian HPP & BEP (+ Tambah Komponen, Target Hari Balik Modal, Kartu Dinamis Auto-Reset, Daftar BEP Preview/Edit/Hapus)
+ *  4. Master QRIS Statis -> Decode `jsQR` -> `MASTER_QRIS_PAYLOAD`
+ *  5. Tab Kelola Staf, RBAC Hapus BEP, Hitung Barokahan & Insentif Staf (+ Slip WA), Rekap Pemilik & Log Aktivitas POS
  */
 (function (global) {
   'use strict';
 
+  function makeZeroBepForm() {
+    return {
+      id_simulasi: '',
+      kategori: 'F&B',
+      nama_produk_simulasi: '',
+      rincianHpp: [{ nama: 'Bahan Baku Utama', biaya: 0 }],
+      harga_jual_unit: 0,
+      biaya_variabel_persen: 0,
+      modal_biaya_tetap: 0,
+      target_hari: 0
+    };
+  }
+
+  function genAutoProductId(kategori) {
+    const map = { 'F&B': 'FNB', 'Fashion': 'FSH', 'Jasa': 'JSA', 'Produk Digital': 'DIG' };
+    const pref = map[kategori] || 'PRD';
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const ymd = String(d.getFullYear()).slice(-2) + pad(d.getMonth() + 1) + pad(d.getDate());
+    const rnd = String(Math.floor(100 + Math.random() * 900));
+    return `${pref}-${ymd}-${rnd}`;
+  }
+
+  function makeAutoSkuId(prodId, varian) {
+    const cleanV = String(varian || 'REG').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '').slice(0, 8) || 'REG';
+    return `${String(prodId || 'PRD').trim()}-${cleanV}`;
+  }
+
   const toolsState = {
-    subTab: 'catalog', // catalog | restock | calculator | qris
+    subTab: 'catalog', // catalog | restock | calculator | qris | staff
+    prodForm: {
+      isEdit: false,
+      kategori: 'F&B',
+      product_id: genAutoProductId('F&B'),
+      sku_id: '',
+      nama_produk: '',
+      nama_varian: 'Reguler',
+      harga_jual: 0,
+      hpp_weighted: 0,
+      stok_fisik: 10,
+      stok_minimum: 5,
+      berat_gram: 250,
+      foto_url: '',
+      deskripsi: '',
+      is_aktif: true,
+      id_pemilik: '',
+      nama_pemilik: 'Usaha MQ12',
+      skema_bagi_hasil: 'MILIK_SENDIRI',
+      persen_pemilik: 0
+    },
+    bepForm: makeZeroBepForm(),
+    bepList: [],
+    allowDeleteBep: false,
+    bepLoading: false,
+    bepSaving: false,
     decodedQrisPayload: '',
     qrisDecodeStatus: '',
     qrisSaving: false,
-    calc: {
-      bahanBaku: 12000,
-      kemasan: 1500,
-      tenagaKerja: 2000,
-      hargaJual: 35000,
-      biayaTetapBulanan: 3000000
-    }
+    // Staff, Barokahan, Pemilik, Audit Log
+    staffList: [],
+    auditLogs: [],
+    rekapPemilik: [],
+    staffLoaded: false,
+    barokahanForm: { id_staf: '', tgl_awal: '', tgl_akhir: '', bonus_tambahan: 0, periode_label: '' },
+    barokahanPreview: null,
+    recentSlips: []
   };
+  toolsState.prodForm.sku_id = makeAutoSkuId(toolsState.prodForm.product_id, toolsState.prodForm.nama_varian);
 
   function esc(s) {
     return String(s == null ? '' : s)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
   function rp(v) {
-    return 'Rp ' + Math.round(Number(v) || 0).toLocaleString('id-ID');
+    return typeof global.formatRupiah === 'function'
+      ? global.formatRupiah(v)
+      : new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(Math.round(Number(v) || 0));
   }
+  function parseRp(v) {
+    return typeof global.parseRupiah === 'function' ? global.parseRupiah(v) : (Number(String(v || '').replace(/[^\d-]/g, '')) || 0);
+  }
+  function rpInput(id, val, opts) {
+    return typeof global.rpInputHtml === 'function' ? global.rpInputHtml(id, val, opts) : '';
+  }
+
+  function computeBepMetrics(f) {
+    const hppTotal = (f.rincianHpp || []).reduce((a, r) => a + Math.max(0, Number(r.biaya) || 0), 0);
+    const harga = Math.max(0, Number(f.harga_jual_unit) || 0);
+    const varPct = Math.max(0, Math.min(100, Number(f.biaya_variabel_persen) || 0));
+    const varRp = Math.round(harga * (varPct / 100));
+    const modal = Math.max(0, Number(f.modal_biaya_tetap) || 0);
+    const targetHari = Math.max(0, Math.floor(Number(f.target_hari) || 0));
+
+    const marginRp = harga - hppTotal - varRp;
+    const marginPct = harga > 0 ? Math.round((marginRp / harga) * 1000) / 10 : 0;
+    const foodCostPct = harga > 0 ? Math.round((hppTotal / harga) * 1000) / 10 : 0;
+    const bepUnit = (marginRp > 0 && modal > 0) ? Math.ceil(modal / marginRp) : 0;
+    const bepRupiah = bepUnit * harga;
+    const targetHarianUnit = (bepUnit > 0 && targetHari > 0) ? Math.ceil(bepUnit / targetHari) : 0;
+    const targetHarianRupiah = targetHarianUnit * harga;
+    const beRoas = marginPct > 0 ? Math.round((100 / marginPct) * 100) / 100 : 0;
+
+    return { hppTotal, harga, varRp, marginRp, marginPct, foodCostPct, bepUnit, bepRupiah, targetHari, targetHarianUnit, targetHarianRupiah, beRoas };
+  }
+
+  function buildBepCardInnerHtml(m) {
+    return `
+      <div class="grid grid-cols-2 gap-3">
+        <div class="bg-white rounded-2xl p-3.5 border-t-4 border-[#000080] shadow-xs">
+          <div class="text-[10px] font-extrabold uppercase text-slate-500">Total HPP / Unit</div>
+          <div class="text-lg font-black text-[#000080] mt-1">${esc(rp(m.hppTotal))}</div>
+          <div class="text-[10px] font-bold text-slate-500 mt-0.5">Food Cost / HPP: ${m.foodCostPct}%</div>
+        </div>
+        <div class="bg-white rounded-2xl p-3.5 border-t-4 border-emerald-600 shadow-xs">
+          <div class="text-[10px] font-extrabold uppercase text-slate-500">Margin Kontribusi</div>
+          <div class="text-lg font-black text-emerald-700 mt-1">${m.marginPct}%</div>
+          <div class="text-[10px] font-bold text-emerald-700 mt-0.5">${esc(rp(m.marginRp))} / unit</div>
+        </div>
+        <div class="bg-white rounded-2xl p-3.5 border-t-4 border-[#800000] shadow-xs">
+          <div class="text-[10px] font-extrabold uppercase text-slate-500">BEP (Balik Modal)</div>
+          <div class="text-lg font-black text-[#800000] mt-1">${m.bepUnit.toLocaleString('id-ID')} Unit</div>
+          <div class="text-[11px] font-extrabold text-[#800000] mt-0.5">${esc(rp(m.bepRupiah))}</div>
+        </div>
+        <div class="bg-white rounded-2xl p-3.5 border-t-4 border-[#FFD700] shadow-xs">
+          <div class="text-[10px] font-extrabold uppercase text-slate-500">Target Penjualan Harian</div>
+          <div class="text-lg font-black text-amber-700 mt-1">${m.targetHarianUnit.toLocaleString('id-ID')} unit/hari</div>
+          <div class="text-[11px] font-extrabold text-amber-800 mt-0.5">${esc(rp(m.targetHarianRupiah))}/hari</div>
+        </div>
+      </div>
+      <div class="rounded-2xl p-3.5 pos-grad text-white text-xs flex flex-wrap items-center justify-between gap-2 border border-[#FFD700]">
+        <div><span class="font-black text-[#FFD700]">Break-Even ROAS:</span> <strong>${m.beRoas > 0 ? m.beRoas + 'x' : '0x'}</strong></div>
+        <div class="text-[11px] text-amber-100">${m.targetHari > 0 ? `Target balik modal dalam ${m.targetHari} hari` : 'Isi Target Hari Balik Modal untuk estimasi harian'}</div>
+      </div>`;
+  }
+
+  function updateBepDynamicCardLive() {
+    const el = document.getElementById('bep-dynamic-card');
+    if (!el) return;
+    el.innerHTML = buildBepCardInnerHtml(computeBepMetrics(toolsState.bepForm));
+  }
+
+  /* ==================== RENDERERS ==================== */
 
   function renderAdminPanel(ctx) {
     if (ctx.role !== 'ADMIN') {
@@ -37,35 +159,37 @@
         <div class="bg-white rounded-3xl p-8 text-center border border-rose-200 space-y-2">
           <i class="fas fa-lock text-3xl text-rose-600"></i>
           <h3 class="text-base font-black text-slate-900">Akses Khusus Admin Usaha</h3>
-          <p class="text-xs text-slate-500">Login menggunakan PIN Admin untuk membuka CRUD Katalog, Weighted HPP, Kalkulator BEP/ROAS, dan Master QRIS.</p>
+          <p class="text-xs text-slate-500">Login menggunakan PIN Admin untuk membuka CRUD Katalog, Weighted HPP, BEP, Master QRIS, dan Kelola Staf/Barokahan.</p>
         </div>`;
     }
 
     const tabs = [
       { id: 'catalog', label: 'CRUD Produk', icon: 'fa-box-open' },
-      { id: 'restock', label: 'Restock Weighted HPP', icon: 'fa-cubes-stacked' },
-      { id: 'calculator', label: 'Kalkulator BEP/ROAS', icon: 'fa-calculator' },
-      { id: 'qris', label: 'Master QRIS (jsQR)', icon: 'fa-qrcode' }
+      { id: 'restock', label: 'Restock HPP', icon: 'fa-cubes-stacked' },
+      { id: 'calculator', label: 'Kalkulator HPP & BEP', icon: 'fa-calculator' },
+      { id: 'qris', label: 'Master QRIS', icon: 'fa-qrcode' },
+      { id: 'staff', label: 'Staf, Barokahan & Audit', icon: 'fa-users-gear' }
     ];
 
     let bodyHtml = '';
     if (toolsState.subTab === 'catalog') bodyHtml = renderCatalogForm(ctx);
     else if (toolsState.subTab === 'restock') bodyHtml = renderRestockForm(ctx);
     else if (toolsState.subTab === 'calculator') bodyHtml = renderCalculator();
-    else bodyHtml = renderQrisUploader(ctx);
+    else if (toolsState.subTab === 'qris') bodyHtml = renderQrisUploader(ctx);
+    else bodyHtml = renderStaffAndBarokahanTab();
 
     return `
       <div class="space-y-4">
         <div class="bg-white rounded-3xl p-3 border border-slate-200 flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap gap-1.5">
             ${tabs.map((t) => `
-              <button type="button" onclick="window.I10PosTools.setSubTab('${t.id}')" class="px-3.5 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 cursor-pointer ${toolsState.subTab === t.id ? 'pos-grad text-[#FFD700] shadow' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}">
+              <button type="button" onclick="window.I10PosTools.setSubTab('${t.id}')" class="px-3 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 cursor-pointer ${toolsState.subTab === t.id ? 'pos-grad text-[#FFD700] shadow' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}">
                 <i class="fas ${t.icon}"></i><span>${t.label}</span>
               </button>
             `).join('')}
           </div>
           <button type="button" onclick="window.I10PosTools.syncAllFirebase()" class="px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#000080] text-xs font-black cursor-pointer">
-            <i class="fas fa-arrows-rotate mr-1"></i>Sync All ke Firebase
+            <i class="fas fa-arrows-rotate mr-1"></i>Sync Firebase
           </button>
         </div>
         ${bodyHtml}
@@ -74,37 +198,80 @@
 
   function renderCatalogForm(ctx) {
     const skus = ctx.skuCatalog || [];
+    const pf = toolsState.prodForm;
+    const isFashion = pf.kategori === 'Fashion';
+
     return `
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <form onsubmit="window.I10PosTools.submitProduct(event)" class="lg:col-span-5 bg-white rounded-3xl p-4 sm:p-5 border border-slate-200 shadow-xs space-y-3">
-          <h3 class="text-sm font-black text-[#000080]"><i class="fas fa-plus-circle text-[#800000] mr-1.5"></i>Tambah / Edit Produk &amp; SKU</h3>
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-black text-[#000080]"><i class="fas fa-plus-circle text-[#800000] mr-1.5"></i>${pf.isEdit ? 'Edit Produk' : 'Tambah Produk Adaptif'}</h3>
+            <button type="button" onclick="window.I10PosTools.resetProdForm()" class="text-[11px] font-extrabold text-[#800000] cursor-pointer">+ Produk Baru</button>
+          </div>
+
           <div class="grid grid-cols-2 gap-2">
-            <input type="text" id="adm-prod-id" placeholder="Product ID (kosong=baru)" class="px-3 py-2 rounded-xl bg-slate-50 border text-xs font-mono font-bold" />
-            <input type="text" id="adm-sku-id" placeholder="SKU ID (kosong=baru)" class="px-3 py-2 rounded-xl bg-slate-50 border text-xs font-mono font-bold" />
+            <div>
+              <label class="block text-[10px] font-bold text-slate-500 mb-0.5">Kategori *</label>
+              <select id="adm-kat" onchange="window.I10PosTools.onProdCategoryChange(this.value)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-extrabold">
+                ${['F&B', 'Fashion', 'Jasa', 'Produk Digital'].map((k) => `<option value="${esc(k)}" ${pf.kategori === k ? 'selected' : ''}>${esc(k)}</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="block text-[10px] font-bold text-slate-500 mb-0.5">Product ID (Auto)</label>
+              <input type="text" id="adm-prod-id" value="${esc(pf.product_id)}" readonly class="w-full px-3 py-2 rounded-xl bg-slate-100 border border-slate-200 text-xs font-mono font-bold text-[#000080]" />
+            </div>
           </div>
-          <input type="text" id="adm-nama" required placeholder="Nama Produk *" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+
+          <input type="text" id="adm-nama" required value="${esc(pf.nama_produk)}" oninput="window.I10PosTools.setProdField('nama_produk', this.value)" placeholder="Nama Produk / Layanan *" class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold" />
+
+          ${isFashion ? `
+            <div class="grid grid-cols-2 gap-2 p-2.5 rounded-2xl bg-indigo-50/70 border border-indigo-200">
+              <div>
+                <label class="block text-[10px] font-bold text-[#000080] mb-0.5">Varian (Ukuran/Warna)</label>
+                <input type="text" id="adm-varian" value="${esc(pf.nama_varian)}" oninput="window.I10PosTools.onProdVarianInput(this.value)" placeholder="cth: Size L Navy" class="w-full px-2.5 py-1.5 rounded-xl bg-white border border-indigo-200 text-xs font-bold" />
+              </div>
+              <div>
+                <label class="block text-[10px] font-bold text-[#000080] mb-0.5">SKU ID (Auto)</label>
+                <input type="text" id="adm-sku-id" value="${esc(pf.sku_id)}" readonly class="w-full px-2.5 py-1.5 rounded-xl bg-slate-100 border border-indigo-200 text-[11px] font-mono font-bold" />
+              </div>
+              <div class="col-span-2">
+                <label class="block text-[10px] font-bold text-[#000080] mb-0.5">Berat Pengiriman Ekspedisi (gram)</label>
+                <input type="number" id="adm-berat" min="0" value="${pf.berat_gram}" oninput="window.I10PosTools.setProdField('berat_gram', Number(this.value)||0)" class="w-full px-2.5 py-1.5 rounded-xl bg-white border border-indigo-200 text-xs font-bold" />
+              </div>
+            </div>
+          ` : `<div class="text-[10px] font-bold text-slate-500 bg-slate-50 rounded-xl px-3 py-1.5 border border-slate-200"><i class="fas fa-wand-magic-sparkles text-[#800000] mr-1"></i>Mode adaptif ${esc(pf.kategori)}: SKU otomatis <code class="font-mono">${esc(pf.sku_id)}</code> (Berat &amp; Varian disembunyikan).</div>`}
+
           <div class="grid grid-cols-2 gap-2">
-            <select id="adm-kat" required class="px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold">
-              <option value="Jasa">Jasa</option>
-              <option value="F&B">F&amp;B</option>
-              <option value="Fashion">Fashion</option>
-              <option value="Produk Digital">Produk Digital</option>
-            </select>
-            <input type="text" id="adm-varian" value="Reguler" placeholder="Nama Varian (cth: Size L)" class="px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+            <div><label class="block text-[10px] font-bold text-slate-500 mb-0.5">Harga Jual *</label>${rpInput('adm-harga', pf.harga_jual, { oninput: "window.I10PosTools.setProdField('harga_jual', window.parseRupiah(this.value))" })}</div>
+            <div><label class="block text-[10px] font-bold text-slate-500 mb-0.5">HPP Awal</label>${rpInput('adm-hpp', pf.hpp_weighted, { oninput: "window.I10PosTools.setProdField('hpp_weighted', window.parseRupiah(this.value))" })}</div>
           </div>
+
           <div class="grid grid-cols-2 gap-2">
-            <div><label class="block text-[10px] font-bold text-slate-500 mb-0.5">Harga Jual (Rp) *</label><input type="number" id="adm-harga" required min="0" value="0" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" /></div>
-            <div><label class="block text-[10px] font-bold text-slate-500 mb-0.5">HPP Awal (Rp)</label><input type="number" id="adm-hpp" min="0" value="0" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" /></div>
+            <div><label class="block text-[10px] font-bold text-slate-500 mb-0.5">${pf.kategori === 'Jasa' ? 'Kuota Slot' : (pf.kategori === 'F&B' ? 'Kuota Porsi' : 'Stok Fisik')}</label><input type="number" id="adm-stok" min="0" value="${pf.stok_fisik}" oninput="window.I10PosTools.setProdField('stok_fisik', Number(this.value)||0)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" /></div>
+            <div><label class="block text-[10px] font-bold text-slate-500 mb-0.5">Batas Alert Min</label><input type="number" id="adm-min" min="0" value="${pf.stok_minimum}" oninput="window.I10PosTools.setProdField('stok_minimum', Number(this.value)||0)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" /></div>
           </div>
-          <div class="grid grid-cols-3 gap-2">
-            <div><label class="block text-[10px] font-bold text-slate-500 mb-0.5">Stok Fisik</label><input type="number" id="adm-stok" min="0" value="10" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" /></div>
-            <div><label class="block text-[10px] font-bold text-slate-500 mb-0.5">Stok Min</label><input type="number" id="adm-min" min="0" value="5" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" /></div>
-            <div><label class="block text-[10px] font-bold text-slate-500 mb-0.5">Berat (gr)</label><input type="number" id="adm-berat" min="0" value="250" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" /></div>
+
+          <!-- BLOK PEMILIK PRODUK (INTERNAL POS/ADMIN — TERSEMBUNYI DARI I10-STORE) -->
+          <div class="rounded-2xl p-3 bg-amber-50/70 border border-amber-300/80 space-y-2">
+            <div class="text-[11px] font-black text-[#800000]"><i class="fas fa-user-shield mr-1"></i>Pemilik Produk (Internal POS/Admin — Tidak Tampil di Store)</div>
+            <div class="grid grid-cols-2 gap-2">
+              <input type="text" id="adm-own-id" value="${esc(pf.id_pemilik)}" oninput="window.I10PosTools.setProdField('id_pemilik', this.value)" placeholder="ID Pemilik / KTA" class="px-2.5 py-1.5 rounded-xl bg-white border border-amber-200 text-xs font-bold" />
+              <input type="text" id="adm-own-nama" value="${esc(pf.nama_pemilik)}" oninput="window.I10PosTools.setProdField('nama_pemilik', this.value)" placeholder="Nama Pemilik" class="px-2.5 py-1.5 rounded-xl bg-white border border-amber-200 text-xs font-bold" />
+              <select id="adm-own-skema" onchange="window.I10PosTools.setProdField('skema_bagi_hasil', this.value)" class="px-2.5 py-1.5 rounded-xl bg-white border border-amber-200 text-xs font-bold">
+                ${['MILIK_SENDIRI', 'KONSINYASI_OMZET', 'BAGI_HASIL_LABA'].map((sk) => `<option value="${sk}" ${pf.skema_bagi_hasil === sk ? 'selected' : ''}>${sk}</option>`).join('')}
+              </select>
+              <div class="flex items-center rounded-xl bg-white border border-amber-200 overflow-hidden">
+                <input type="number" id="adm-own-pct" min="0" max="100" value="${pf.persen_pemilik}" oninput="window.I10PosTools.setProdField('persen_pemilik', Number(this.value)||0)" placeholder="% Pemilik" class="w-full px-2.5 py-1.5 text-xs font-bold focus:outline-none" />
+                <span class="px-2 text-[11px] font-black text-amber-800 bg-amber-100 py-1.5">%</span>
+              </div>
+            </div>
           </div>
-          <input type="url" id="adm-foto" placeholder="URL Foto Produk (opsional)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
-          <textarea id="adm-desc" rows="2" placeholder="Deskripsi singkat produk..." class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold"></textarea>
+
+          <input type="url" id="adm-foto" value="${esc(pf.foto_url)}" oninput="window.I10PosTools.setProdField('foto_url', this.value)" placeholder="URL Foto Produk (opsional)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+          <textarea id="adm-desc" rows="2" oninput="window.I10PosTools.setProdField('deskripsi', this.value)" placeholder="Deskripsi singkat..." class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold">${esc(pf.deskripsi)}</textarea>
+
           <div class="flex items-center justify-between gap-2">
-            <label class="text-xs font-bold flex items-center gap-2"><input type="checkbox" id="adm-aktif" checked class="w-4 h-4 accent-[#800000]" /> Aktif di Store/POS</label>
+            <label class="text-xs font-bold flex items-center gap-2"><input type="checkbox" id="adm-aktif" ${pf.is_aktif ? 'checked' : ''} onchange="window.I10PosTools.setProdField('is_aktif', this.checked)" class="w-4 h-4 accent-[#800000]" /> Aktif</label>
             <button type="submit" class="px-5 py-2.5 rounded-xl pos-grad text-[#FFD700] text-xs font-black border border-[#FFD700] cursor-pointer"><i class="fas fa-save mr-1"></i>Simpan Produk</button>
           </div>
         </form>
@@ -112,12 +279,12 @@
         <div class="lg:col-span-7 bg-white rounded-3xl p-4 sm:p-5 border border-slate-200 shadow-xs space-y-3">
           <div class="flex items-center justify-between">
             <h3 class="text-sm font-black text-[#000080]">Daftar SKU Terdaftar (${skus.length})</h3>
-            <span class="text-[10px] text-slate-400 font-bold">Klik item untuk isi form edit</span>
+            <span class="text-[10px] text-slate-400 font-bold">Klik Edit untuk mengubah data</span>
           </div>
-          <div class="overflow-x-auto max-h-[460px] overflow-y-auto border border-slate-200 rounded-2xl">
+          <div class="overflow-x-auto max-h-[540px] overflow-y-auto border border-slate-200 rounded-2xl">
             <table class="w-full text-xs min-w-[460px]">
               <thead class="sticky top-0 pos-grad text-[#FFD700]">
-                <tr><th class="p-2.5 text-left">Produk / Varian</th><th class="p-2.5 text-left">Kategori</th><th class="p-2.5 text-right">Harga</th><th class="p-2.5 text-right">Fisik / Lock</th><th class="p-2.5 text-center">Edit</th></tr>
+                <tr><th class="p-2.5 text-left">Produk / SKU</th><th class="p-2.5 text-left">Kategori</th><th class="p-2.5 text-right">Harga</th><th class="p-2.5 text-right">Fisik / Lock</th><th class="p-2.5 text-center">Aksi</th></tr>
               </thead>
               <tbody>
                 ${skus.map((s) => `
@@ -142,7 +309,7 @@
       <form onsubmit="window.I10PosTools.submitRestock(event)" class="max-w-xl bg-white rounded-3xl p-5 border border-slate-200 shadow-xs space-y-3.5">
         <div>
           <h3 class="text-sm font-black text-[#000080]"><i class="fas fa-cubes-stacked text-[#800000] mr-1.5"></i>Restock Barang &amp; Weighted Average HPP</h3>
-          <p class="text-[11px] text-slate-500 mt-0.5">Rumus otomatis backend: <code>((Stok Lama × HPP Lama) + (Qty Masuk × Harga Beli)) / Total Stok Baru</code>.</p>
+          <p class="text-[11px] text-slate-500 mt-0.5">Otomatis menghitung Weighted HPP baru dan mencatat log mutasi stok.</p>
         </div>
         <div>
           <label class="block text-[11px] font-bold text-slate-600 mb-1">Pilih Varian SKU *</label>
@@ -152,8 +319,8 @@
           </select>
         </div>
         <div class="grid grid-cols-2 gap-3">
-          <div><label class="block text-[11px] font-bold text-slate-600 mb-1">Qty Masuk *</label><input type="number" id="rst-qty" required min="1" value="10" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 border text-xs font-bold" /></div>
-          <div><label class="block text-[11px] font-bold text-slate-600 mb-1">Harga Beli / Unit (Rp) *</label><input type="number" id="rst-harga" required min="0" value="0" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 border text-xs font-bold" /></div>
+          <div><label class="block text-[11px] font-bold text-slate-600 mb-1">Qty Masuk *</label><input type="number" id="rst-qty" required min="1" value="10" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" /></div>
+          <div><label class="block text-[11px] font-bold text-slate-600 mb-1">Harga Beli / Unit *</label>${rpInput('rst-harga', 0)}</div>
         </div>
         <input type="text" id="rst-ket" placeholder="Keterangan / Supplier / No. Nota (opsional)" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 border text-xs font-bold" />
         <button type="submit" class="w-full py-3 rounded-xl pos-grad text-[#FFD700] text-xs font-black border border-[#FFD700] shadow cursor-pointer">
@@ -163,62 +330,90 @@
   }
 
   function renderCalculator() {
-    const c = toolsState.calc;
-    const totalHpp = (Number(c.bahanBaku) || 0) + (Number(c.kemasan) || 0) + (Number(c.tenagaKerja) || 0);
-    const harga = Math.max(1, Number(c.hargaJual) || 1);
-    const marginRp = harga - totalHpp;
-    const foodCostPct = (totalHpp / harga) * 100;
-    const marginPct = (marginRp / harga) * 100;
-    const bepUnit = marginRp > 0 ? Math.ceil((Number(c.biayaTetapBulanan) || 0) / marginRp) : 0;
-    const bepRupiah = bepUnit * harga;
-    const beRoas = marginPct > 0 ? (100 / marginPct) : 0;
+    const f = toolsState.bepForm;
+    const m = computeBepMetrics(f);
 
     return `
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <div class="lg:col-span-5 bg-white rounded-3xl p-5 border border-slate-200 shadow-xs space-y-3">
-          <h3 class="text-sm font-black text-[#000080]"><i class="fas fa-calculator text-[#800000] mr-1.5"></i>Input Parameter Bisnis</h3>
-          ${[
-            { k: 'bahanBaku', lb: 'Biaya Bahan Baku / Modal Produk per Unit (Rp)' },
-            { k: 'kemasan', lb: 'Biaya Kemasan / Packaging per Unit (Rp)' },
-            { k: 'tenagaKerja', lb: 'Biaya Tenaga Kerja / Variabel Lain per Unit (Rp)' },
-            { k: 'hargaJual', lb: 'Harga Jual ke Konsumen (Rp)' },
-            { k: 'biayaTetapBulanan', lb: 'Biaya Tetap Operasional per Bulan (Sewa/Listrik/Gaji)' }
-          ].map((f) => `
-            <div>
-              <label class="block text-[11px] font-bold text-slate-600 mb-1">${f.lb}</label>
-              <input type="number" min="0" step="500" value="${c[f.k]}" oninput="window.I10PosTools.updateCalc('${f.k}', this.value)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-extrabold" />
+      <div class="space-y-4">
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <form onsubmit="window.I10PosTools.saveBepSimulation(event)" class="lg:col-span-6 bg-white rounded-3xl p-4 sm:p-5 border border-slate-200 shadow-xs space-y-3">
+            <div class="flex items-center justify-between">
+              <h3 class="text-sm font-black text-[#000080]"><i class="fas fa-calculator text-[#800000] mr-1.5"></i>Kalkulator Rincian HPP &amp; BEP</h3>
+              <button type="button" onclick="window.I10PosTools.resetBepForm()" class="text-[11px] font-extrabold text-slate-500 hover:text-[#800000] cursor-pointer">Reset ke 0</button>
             </div>
-          `).join('')}
+
+            <div class="grid grid-cols-3 gap-2">
+              <select onchange="window.I10PosTools.setBepField('kategori', this.value)" class="px-2.5 py-2 rounded-xl bg-slate-50 border text-xs font-bold">
+                ${['F&B', 'Fashion', 'Jasa', 'Produk Digital'].map((k) => `<option value="${esc(k)}" ${f.kategori === k ? 'selected' : ''}>${esc(k)}</option>`).join('')}
+              </select>
+              <input type="text" required value="${esc(f.nama_produk_simulasi)}" oninput="window.I10PosTools.setBepFieldSilent('nama_produk_simulasi', this.value)" placeholder="Nama Produk Simulasi *" class="col-span-2 px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+            </div>
+
+            <!-- Rincian Komponen HPP -->
+            <div class="rounded-2xl p-3 bg-slate-50 border border-slate-200 space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-extrabold text-[#000080]">Rincian Komponen HPP per Unit</span>
+                <button type="button" onclick="window.I10PosTools.addHppComponent()" class="px-2.5 py-1 rounded-lg bg-[#800000] text-[#FFD700] text-[10px] font-black cursor-pointer">+ Tambah Komponen</button>
+              </div>
+              <div class="space-y-1.5">
+                ${f.rincianHpp.map((comp, idx) => `
+                  <div class="grid grid-cols-12 gap-1.5 items-center">
+                    <input type="text" value="${esc(comp.nama)}" oninput="window.I10PosTools.updateHppCompName(${idx}, this.value)" placeholder="Nama komponen (cth: Kemasan)" class="col-span-6 px-2.5 py-1.5 rounded-xl bg-white border text-xs font-bold" />
+                    <div class="col-span-5">${rpInput('', comp.biaya, { borderCls: 'border-slate-200 bg-white', oninput: `window.I10PosTools.updateHppCompCost(${idx}, this.value)` })}</div>
+                    <button type="button" onclick="window.I10PosTools.removeHppComp(${idx})" class="col-span-1 h-8 rounded-lg bg-rose-50 text-rose-600 text-xs font-black cursor-pointer">&times;</button>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2.5">
+              <div><label class="block text-[10px] font-bold text-slate-600 mb-1">Harga Jual / Unit</label>${rpInput('bep-harga', f.harga_jual_unit, { oninput: "window.I10PosTools.onBepMoney('harga_jual_unit', this.value)" })}</div>
+              <div><label class="block text-[10px] font-bold text-slate-600 mb-1">Biaya Variabel (%)</label><input type="number" min="0" max="100" step="0.5" value="${f.biaya_variabel_persen}" oninput="window.I10PosTools.onBepNumber('biaya_variabel_persen', this.value)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-extrabold" /></div>
+              <div><label class="block text-[10px] font-bold text-slate-600 mb-1">Modal / Biaya Tetap</label>${rpInput('bep-modal', f.modal_biaya_tetap, { oninput: "window.I10PosTools.onBepMoney('modal_biaya_tetap', this.value)" })}</div>
+              <div><label class="block text-[10px] font-bold text-slate-600 mb-1">Target Hari Balik Modal</label><input type="number" min="0" step="1" value="${f.target_hari}" oninput="window.I10PosTools.onBepNumber('target_hari', this.value)" placeholder="cth: 30" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-extrabold" /></div>
+            </div>
+
+            <button type="submit" ${toolsState.bepSaving ? 'disabled' : ''} class="w-full py-3 rounded-2xl pos-grad text-[#FFD700] text-xs font-black border-2 border-[#FFD700] shadow cursor-pointer">
+              <i class="fas ${toolsState.bepSaving ? 'fa-spinner fa-spin' : 'fa-bookmark'} mr-1.5"></i>${toolsState.bepSaving ? 'Menyimpan...' : 'Simpan ke Daftar BEP (Auto-Reset Form)'}
+            </button>
+          </form>
+
+          <!-- KARTU PENILAIAN DINAMIS -->
+          <div id="bep-dynamic-card" class="lg:col-span-6 space-y-3">
+            ${buildBepCardInnerHtml(m)}
+          </div>
         </div>
 
-        <div class="lg:col-span-7 space-y-3">
-          <div class="grid grid-cols-2 gap-3">
-            <div class="bg-white rounded-2xl p-4 border-t-4 border-[#000080] shadow-xs">
-              <div class="text-[10px] font-extrabold uppercase text-slate-500">Total HPP / Unit</div>
-              <div class="text-xl font-black text-[#000080] mt-1">${esc(rp(totalHpp))}</div>
-              <div class="text-[11px] font-bold ${foodCostPct <= 35 ? 'text-emerald-700' : (foodCostPct <= 55 ? 'text-amber-700' : 'text-rose-700')} mt-1">Food Cost / HPP Ratio: ${foodCostPct.toFixed(1)}%</div>
+        <!-- DAFTAR SIMULASI BEP -->
+        <div class="bg-white rounded-3xl p-4 sm:p-5 border border-slate-200 shadow-xs space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 class="text-sm font-black text-[#000080]">Daftar Simulasi BEP Tersimpan (${toolsState.bepList.length})</h4>
+              <div class="text-[10px] text-slate-500">Hapus simulasi: ${toolsState.allowDeleteBep ? '<span class="text-emerald-700 font-extrabold">Diizinkan (RBAC AKTIF)</span>' : '<span class="text-rose-600 font-extrabold">Dikunci (Aktifkan di Tab Staf &amp; Audit)</span>'}</div>
             </div>
-            <div class="bg-white rounded-2xl p-4 border-t-4 border-emerald-600 shadow-xs">
-              <div class="text-[10px] font-extrabold uppercase text-slate-500">Margin Laba Kotor / Unit</div>
-              <div class="text-xl font-black text-emerald-700 mt-1">${esc(rp(marginRp))}</div>
-              <div class="text-[11px] font-bold text-emerald-700 mt-1">Gross Margin: ${marginPct.toFixed(1)}%</div>
-            </div>
-            <div class="bg-white rounded-2xl p-4 border-t-4 border-[#800000] shadow-xs">
-              <div class="text-[10px] font-extrabold uppercase text-slate-500">Break-Even Point (BEP)</div>
-              <div class="text-xl font-black text-[#800000] mt-1">${bepUnit > 0 ? bepUnit.toLocaleString('id-ID') + ' Unit' : 'Tidak Valid'}</div>
-              <div class="text-[11px] font-bold text-slate-600 mt-1">Omzet BEP: ${esc(rp(bepRupiah))} / bln</div>
-            </div>
-            <div class="bg-white rounded-2xl p-4 border-t-4 border-[#FFD700] shadow-xs">
-              <div class="text-[10px] font-extrabold uppercase text-slate-500">Break-Even ROAS (Iklan)</div>
-              <div class="text-xl font-black text-amber-700 mt-1">${beRoas > 0 ? beRoas.toFixed(2) + 'x' : '-'}</div>
-              <div class="text-[11px] font-bold text-slate-600 mt-1">Target ROAS minimal agar tidak rugi iklan</div>
-            </div>
+            <button type="button" onclick="window.I10PosTools.loadBepList()" class="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-extrabold cursor-pointer"><i class="fas fa-rotate mr-1"></i>Refresh</button>
           </div>
-
-          <div class="rounded-2xl p-4 pos-grad text-white text-xs space-y-1.5 border border-[#FFD700]">
-            <div class="font-black text-[#FFD700]"><i class="fas fa-lightbulb mr-1"></i>Rekomendasi Analisis Cepat</div>
-            <div>&bull; Food Cost ideal F&amp;B berada di <strong>25% – 35%</strong>; Fashion/Retail di <strong>40% – 55%</strong>.</div>
-            <div>&bull; Jika beriklan (Meta/TikTok Ads), jaga ROAS aktual <strong>di atas ${beRoas > 0 ? (beRoas * 1.3).toFixed(2) : '2.50'}x</strong> agar tetap profit bersih setelah biaya tetap.</div>
+          <div class="overflow-x-auto border border-slate-200 rounded-2xl">
+            <table class="w-full text-xs min-w-[620px]">
+              <thead class="pos-grad text-[#FFD700]">
+                <tr><th class="p-2.5 text-left">Produk Simulasi</th><th class="p-2.5 text-right">HPP / Jual</th><th class="p-2.5 text-right">BEP Unit &amp; Rupiah</th><th class="p-2.5 text-right">Target Harian</th><th class="p-2.5 text-center">Aksi</th></tr>
+              </thead>
+              <tbody>
+                ${toolsState.bepList.length === 0 ? '<tr><td colspan="5" class="p-6 text-center text-slate-400 font-bold">Belum ada simulasi BEP tersimpan.</td></tr>' : toolsState.bepList.map((s) => `
+                  <tr class="border-b border-slate-100 hover:bg-slate-50">
+                    <td class="p-2.5"><div class="font-extrabold text-slate-900">${esc(s.nama_produk_simulasi)}</div><div class="text-[10px] text-slate-500">${esc(s.kategori)} &bull; ${esc(s.tanggal_wib || '')}</div></td>
+                    <td class="p-2.5 text-right"><div class="font-bold text-[#000080]">${esc(rp(s.hpp_total_unit))}</div><div class="text-[10px] text-slate-500">Jual ${esc(rp(s.harga_jual_unit))}</div></td>
+                    <td class="p-2.5 text-right"><div class="font-black text-[#800000]">${Number(s.bep_unit || 0).toLocaleString('id-ID')} unit</div><div class="text-[10px] font-bold">${esc(rp(s.bep_rupiah))}</div></td>
+                    <td class="p-2.5 text-right"><div class="font-extrabold text-amber-700">${Number(s.target_harian_unit || 0).toLocaleString('id-ID')} unit/hr</div><div class="text-[10px] font-bold">${esc(rp(s.target_harian_rupiah))}/hr</div></td>
+                    <td class="p-2.5 text-center whitespace-nowrap">
+                      <button type="button" onclick="window.I10PosTools.previewBep('${esc(s.id_simulasi)}')" class="px-2 py-1 rounded-lg bg-blue-50 text-[#000080] text-[10px] font-extrabold cursor-pointer">Preview</button>
+                      <button type="button" onclick="window.I10PosTools.editBep('${esc(s.id_simulasi)}')" class="px-2 py-1 rounded-lg bg-amber-100 text-amber-900 text-[10px] font-extrabold cursor-pointer ml-1">Edit</button>
+                      ${toolsState.allowDeleteBep ? `<button type="button" onclick="window.I10PosTools.deleteBep('${esc(s.id_simulasi)}')" class="px-2 py-1 rounded-lg bg-rose-100 text-rose-700 text-[10px] font-extrabold cursor-pointer ml-1">Hapus</button>` : ''}
+                    </td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
           </div>
         </div>
       </div>`;
@@ -230,62 +425,380 @@
       <div class="max-w-2xl bg-white rounded-3xl p-5 border border-slate-200 shadow-xs space-y-4">
         <div>
           <h3 class="text-sm font-black text-[#000080]"><i class="fas fa-qrcode text-[#800000] mr-1.5"></i>Upload Gambar Master QRIS Statis (Decode via jsQR)</h3>
-          <p class="text-[11px] text-slate-500 mt-0.5">Upload gambar QRIS statis resmi toko. Sistem akan men-decode string EMVCo secara lokal dengan <code>jsQR</code> lalu menyimpannya ke <code>MASTER_QRIS_PAYLOAD</code> agar I10-Store bisa mencetak QRIS Dinamis ber-nominal otomatis.</p>
+          <p class="text-[11px] text-slate-500 mt-0.5">Decode payload EMVCo statis lalu simpan ke <code>MASTER_QRIS_PAYLOAD</code>.</p>
         </div>
-
         <div class="rounded-2xl p-4 bg-slate-50 border-2 border-dashed border-[#800000]/40 text-center space-y-2">
           <input type="file" id="qris-img-file" accept="image/*" onchange="window.I10PosTools.decodeQrisImage(this)" class="w-full text-xs file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-black file:bg-[#800000] file:text-[#FFD700] cursor-pointer" />
-          <div class="text-[11px] font-bold text-slate-600">${esc(toolsState.qrisDecodeStatus || 'Pilih gambar QRIS statis (JPG/PNG) untuk di-scan otomatis.')}</div>
+          <div class="text-[11px] font-bold text-slate-600">${esc(toolsState.qrisDecodeStatus || 'Pilih gambar QRIS statis (JPG/PNG).')}</div>
         </div>
-
-        <div>
-          <label class="block text-[11px] font-bold text-slate-600 mb-1">Payload EMVCo QRIS (MASTER_QRIS_PAYLOAD)</label>
-          <textarea id="qris-payload-textarea" rows="4" placeholder="000201010211..." class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs font-mono font-bold">${esc(activePayload)}</textarea>
-        </div>
-
+        <textarea id="qris-payload-textarea" rows="3" placeholder="000201010211..." class="w-full p-3 rounded-xl bg-slate-50 border text-xs font-mono font-bold">${esc(activePayload)}</textarea>
         <button type="button" ${toolsState.qrisSaving ? 'disabled' : ''} onclick="window.I10PosTools.saveMasterQris()" class="w-full py-3 rounded-xl pos-grad text-[#FFD700] text-xs font-black border border-[#FFD700] shadow cursor-pointer">
-          <i class="fas ${toolsState.qrisSaving ? 'fa-spinner fa-spin' : 'fa-cloud-arrow-up'} mr-1.5"></i>Simpan MASTER_QRIS_PAYLOAD &amp; Push ke Firebase
+          <i class="fas ${toolsState.qrisSaving ? 'fa-spinner fa-spin' : 'fa-cloud-arrow-up'} mr-1.5"></i>Simpan MASTER_QRIS_PAYLOAD
         </button>
       </div>`;
   }
 
-  function decodeQrisImage(inputEl) {
-    const file = inputEl && inputEl.files && inputEl.files[0];
-    if (!file) return;
-    if (typeof global.jsQR !== 'function') {
-      global.I10Pos.toast('Library jsQR belum termuat.', 'error');
+  function renderStaffAndBarokahanTab() {
+    const bp = toolsState.barokahanPreview;
+    const bf = toolsState.barokahanForm;
+    return `
+      <div class="space-y-4">
+        <!-- 1. MANAJEMEN STAF & SAKELAR RBAC HAPUS BEP -->
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <form onsubmit="window.I10PosTools.submitStaff(event)" class="lg:col-span-5 bg-white rounded-3xl p-4 sm:p-5 border border-slate-200 shadow-xs space-y-3">
+            <h3 class="text-sm font-black text-[#000080]"><i class="fas fa-user-plus text-[#800000] mr-1.5"></i>Kelola Akun Staf POS</h3>
+            <div class="grid grid-cols-2 gap-2">
+              <input type="text" id="stf-id" placeholder="ID Staf (kosong=baru)" class="px-3 py-2 rounded-xl bg-slate-50 border text-xs font-mono font-bold" />
+              <select id="stf-role" class="px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold"><option value="KASIR">KASIR</option><option value="ADMIN">ADMIN</option></select>
+            </div>
+            <input type="text" id="stf-nama" required placeholder="Nama Lengkap Staf *" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+            <div class="grid grid-cols-2 gap-2">
+              <input type="text" id="stf-hp" placeholder="No. WA / KTA" class="px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+              <input type="text" id="stf-pin" required placeholder="PIN Akses Unik *" class="px-3 py-2 rounded-xl bg-slate-50 border text-xs font-mono font-bold" />
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <div><label class="block text-[10px] font-bold text-slate-500 mb-0.5">Tarif / Shift</label>${rpInput('stf-tarif', 50000)}</div>
+              <div><label class="block text-[10px] font-bold text-slate-500 mb-0.5">Insentif Omzet (%)</label><input type="number" id="stf-ins" min="0" max="100" step="0.5" value="2" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" /></div>
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <select id="stf-status" class="px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold"><option value="AKTIF">AKTIF</option><option value="NONAKTIF">NONAKTIF</option></select>
+              <button type="submit" class="px-5 py-2 rounded-xl pos-grad text-[#FFD700] text-xs font-black border border-[#FFD700] cursor-pointer">Simpan Staf</button>
+            </div>
+
+            <!-- Sakelar RBAC ALLOW_DELETE_BEP -->
+            <div class="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
+              <div>
+                <div class="text-xs font-extrabold text-[#000080]">Izinkan Hapus Riwayat BEP</div>
+                <div class="text-[10px] text-slate-500">Sakelar RBAC <code>ALLOW_DELETE_BEP</code> (Khusus Admin)</div>
+              </div>
+              <label class="inline-flex items-center cursor-pointer">
+                <input type="checkbox" class="sr-only" ${toolsState.allowDeleteBep ? 'checked' : ''} onchange="window.I10PosTools.toggleAllowDeleteBep(this.checked)" />
+                <span class="w-11 h-6 rounded-full px-0.5 flex items-center ${toolsState.allowDeleteBep ? 'bg-[#800000] justify-end' : 'bg-slate-300 justify-start'}"><span class="w-5 h-5 rounded-full bg-white shadow"></span></span>
+              </label>
+            </div>
+          </form>
+
+          <!-- 2. HITUNG BAROKAHAN & INSENTIF STAF -->
+          <div class="lg:col-span-7 bg-white rounded-3xl p-4 sm:p-5 border border-slate-200 shadow-xs space-y-3">
+            <h3 class="text-sm font-black text-[#000080]"><i class="fas fa-hand-holding-dollar text-[#800000] mr-1.5"></i>Hitung Barokahan &amp; Insentif Staf</h3>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <select id="bar-staf" onchange="window.I10PosTools.setBarField('id_staf', this.value)" class="px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold">
+                <option value="">-- Pilih Staf --</option>
+                ${toolsState.staffList.map((s) => `<option value="${esc(s.id_staf)}" ${bf.id_staf === s.id_staf ? 'selected' : ''}>${esc(s.nama_lengkap)} (${esc(s.role)} • ${esc(rp(s.tarif_per_shift))}/shift)</option>`).join('')}
+              </select>
+              ${rpInput('bar-bonus', bf.bonus_tambahan, { placeholder: 'Bonus Tambahan', oninput: "window.I10PosTools.setBarField('bonus_tambahan', window.parseRupiah(this.value))" })}
+              <input type="date" id="bar-awal" value="${esc(bf.tgl_awal)}" onchange="window.I10PosTools.setBarField('tgl_awal', this.value)" class="px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+              <input type="date" id="bar-akhir" value="${esc(bf.tgl_akhir)}" onchange="window.I10PosTools.setBarField('tgl_akhir', this.value)" class="px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <button type="button" onclick="window.I10PosTools.previewBarokahan()" class="px-4 py-2 rounded-xl pos-grad text-[#FFD700] text-xs font-black cursor-pointer"><i class="fas fa-calculator mr-1"></i>Hitung Preview</button>
+              ${bp ? `
+                <button type="button" onclick="window.I10PosTools.saveBarokahanSlip()" class="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-black cursor-pointer"><i class="fas fa-save mr-1"></i>Simpan Slip</button>
+                <a href="${buildBarokahanWaUrl(bp)}" target="_blank" rel="noopener" class="px-4 py-2 rounded-xl bg-green-600 text-white text-xs font-black"><i class="fab fa-whatsapp mr-1"></i>Kirim Slip WA</a>
+              ` : ''}
+            </div>
+
+            ${bp ? `
+              <div class="rounded-2xl p-3.5 bg-gradient-to-br from-[#800000]/5 to-[#000080]/5 border border-[#800000]/25 text-xs space-y-1">
+                <div class="font-black text-[#000080]">${esc(bp.nama_staf)} (${esc(bp.tgl_awal)} s/d ${esc(bp.tgl_akhir)})</div>
+                <div class="flex justify-between"><span>Barokahan Shift (${bp.jumlah_shift} shift × ${esc(rp(bp.tarif_per_shift))})</span><strong>${esc(rp(bp.barokahan_shift))}</strong></div>
+                <div class="flex justify-between"><span>Insentif Omzet (${bp.persen_insentif}% × ${esc(rp(bp.omzet_diproses))})</span><strong>${esc(rp(bp.insentif_omzet))}</strong></div>
+                <div class="flex justify-between"><span>Bonus Tambahan</span><strong>${esc(rp(bp.bonus_tambahan))}</strong></div>
+                <div class="flex justify-between text-rose-700"><span>Potongan Selisih Kas Minus</span><strong>-${esc(rp(bp.potongan_kas))}</strong></div>
+                <div class="flex justify-between text-sm font-black text-emerald-700 pt-1 border-t border-slate-200"><span>TOTAL DITERIMA</span><span>${esc(rp(bp.total_diterima))}</span></div>
+              </div>
+            ` : '<div class="text-xs text-slate-400">Pilih staf lalu klik Hitung Preview untuk melihat kalkulasi otomatis dari Sesi Kasir &amp; Order Selesai.</div>'}
+          </div>
+        </div>
+
+        <!-- 3. REKAP PEMILIK PRODUK -->
+        <div class="bg-white rounded-3xl p-4 sm:p-5 border border-slate-200 shadow-xs space-y-2.5">
+          <h4 class="text-sm font-black text-[#000080]"><i class="fas fa-handshake-angle text-[#800000] mr-1.5"></i>Rekap Pemilik Produk &amp; Hak Setoran</h4>
+          <div class="overflow-x-auto border border-slate-200 rounded-2xl">
+            <table class="w-full text-xs min-w-[520px]">
+              <thead class="pos-grad text-[#FFD700]"><tr><th class="p-2.5 text-left">Pemilik</th><th class="p-2.5 text-left">Skema</th><th class="p-2.5 text-right">Qty</th><th class="p-2.5 text-right">Omzet Produk</th><th class="p-2.5 text-right">Hak Setoran Pemilik</th></tr></thead>
+              <tbody>
+                ${toolsState.rekapPemilik.length === 0 ? '<tr><td colspan="5" class="p-4 text-center text-slate-400">Belum ada transaksi produk pemilik.</td></tr>' : toolsState.rekapPemilik.map((p) => `
+                  <tr class="border-b border-slate-100">
+                    <td class="p-2.5 font-extrabold">${esc(p.nama_pemilik)}</td>
+                    <td class="p-2.5 text-[11px]">${esc(p.skema_bagi_hasil)} (${p.persen_pemilik}%)</td>
+                    <td class="p-2.5 text-right font-bold">${p.qty_terjual}</td>
+                    <td class="p-2.5 text-right font-bold text-[#000080]">${esc(rp(p.omzet_produk))}</td>
+                    <td class="p-2.5 text-right font-black text-[#800000]">${esc(rp(p.hak_setoran_pemilik))}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- 4. LOG AKTIVITAS POS -->
+        <div class="bg-white rounded-3xl p-4 sm:p-5 border border-slate-200 shadow-xs space-y-2.5">
+          <div class="flex items-center justify-between">
+            <h4 class="text-sm font-black text-[#000080]"><i class="fas fa-clipboard-list text-[#800000] mr-1.5"></i>Log Aktivitas POS (${toolsState.auditLogs.length})</h4>
+            <button type="button" onclick="window.I10PosTools.loadStaffAndAdminData()" class="px-3 py-1 rounded-xl bg-slate-100 text-xs font-extrabold cursor-pointer"><i class="fas fa-rotate mr-1"></i>Refresh</button>
+          </div>
+          <div class="overflow-x-auto max-h-72 overflow-y-auto border border-slate-200 rounded-2xl">
+            <table class="w-full text-xs min-w-[580px]">
+              <thead class="sticky top-0 pos-grad text-[#FFD700]"><tr><th class="p-2 text-left">Waktu WIB</th><th class="p-2 text-left">Staf / Role</th><th class="p-2 text-left">Aksi</th><th class="p-2 text-left">Target &amp; Detail</th></tr></thead>
+              <tbody>
+                ${toolsState.auditLogs.map((l) => `
+                  <tr class="border-b border-slate-100">
+                    <td class="p-2 text-[10px] font-mono whitespace-nowrap">${esc(l.timestamp_wib)}</td>
+                    <td class="p-2 font-bold whitespace-nowrap">${esc(l.nama_staf)} <span class="text-[10px] text-slate-400">(${esc(l.role)})</span></td>
+                    <td class="p-2"><span class="px-2 py-0.5 rounded bg-slate-100 text-[10px] font-black text-[#000080]">${esc(l.jenis_aksi)}</span></td>
+                    <td class="p-2 text-[11px] text-slate-700"><span class="font-mono font-bold">${esc(l.target_id)}</span> — ${esc(l.ringkasan_detail)}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function buildBarokahanWaUrl(bp) {
+    const stf = toolsState.staffList.find((s) => s.id_staf === bp.id_staf) || {};
+    let hp = String(stf.kta_atau_hp || '').replace(/[^\d]/g, '');
+    if (hp.startsWith('0')) hp = '62' + hp.slice(1);
+    const msg = `*SLIP BAROKAHAN & INSENTIF STAF MQ12*\nNama: *${bp.nama_staf}*\nPeriode: ${bp.tgl_awal} s/d ${bp.tgl_akhir}\n\n• Barokahan Shift (${bp.jumlah_shift}x): ${rp(bp.barokahan_shift)}\n• Insentif Omzet (${bp.persen_insentif}%): ${rp(bp.insentif_omzet)}\n• Bonus Tambahan: ${rp(bp.bonus_tambahan)}\n• Potongan Selisih Kas: -${rp(bp.potongan_kas)}\n\n*TOTAL DITERIMA: ${rp(bp.total_diterima)}*\nJazakumullahu khairan atas amanahnya!`;
+    return `https://wa.me/${hp}?text=${encodeURIComponent(msg)}`;
+  }
+
+  /* ==================== ACTIONS ==================== */
+
+  async function loadBepList() {
+    toolsState.bepLoading = true;
+    try {
+      const res = await global.I10Pos.apiPost({ action: 'listBepSimulations', pin: global.I10Pos.getPin() });
+      toolsState.bepList = res.simulations || [];
+      toolsState.allowDeleteBep = Boolean(res.allow_delete_bep);
+    } catch (e) {}
+    toolsState.bepLoading = false;
+    global.I10Pos.render();
+  }
+
+  async function loadStaffAndAdminData() {
+    try {
+      const [stfRes, execRes, bepRes] = await Promise.all([
+        global.I10Pos.apiPost({ action: 'listStaffAndLogs', pin: global.I10Pos.getPin(), limit: 50 }),
+        global.I10Pos.apiPost({ action: 'getExecutiveSummary', pin: global.I10Pos.getPin() }),
+        global.I10Pos.apiPost({ action: 'listBepSimulations', pin: global.I10Pos.getPin() })
+      ]);
+      toolsState.staffList = stfRes.staff || [];
+      toolsState.auditLogs = stfRes.logs || [];
+      toolsState.rekapPemilik = execRes.rekap_pemilik || [];
+      toolsState.bepList = bepRes.simulations || [];
+      toolsState.allowDeleteBep = Boolean(bepRes.allow_delete_bep);
+      toolsState.staffLoaded = true;
+    } catch (e) {}
+    global.I10Pos.render();
+  }
+
+  async function saveBepSimulation(ev) {
+    if (ev && ev.preventDefault) ev.preventDefault();
+    const f = toolsState.bepForm;
+    if (!String(f.nama_produk_simulasi || '').trim()) {
+      global.I10Pos.toast('Nama Produk Simulasi wajib diisi.', 'warning');
       return;
     }
+    const m = computeBepMetrics(f);
+    toolsState.bepSaving = true;
+    global.I10Pos.render();
+    try {
+      await global.I10Pos.apiPost({
+        action: 'upsertBepSimulation',
+        pin: global.I10Pos.getPin(),
+        simulation: {
+          id_simulasi: f.id_simulasi,
+          kategori: f.kategori,
+          nama_produk_simulasi: f.nama_produk_simulasi,
+          rincian_hpp_json: f.rincianHpp,
+          hpp_total_unit: m.hppTotal,
+          harga_jual_unit: m.harga,
+          biaya_variabel_persen: f.biaya_variabel_persen,
+          modal_biaya_tetap: f.modal_biaya_tetap,
+          target_hari: Math.max(1, m.targetHari),
+          bep_unit: m.bepUnit,
+          bep_rupiah: m.bepRupiah,
+          target_harian_unit: m.targetHarianUnit,
+          target_harian_rupiah: m.targetHarianRupiah
+        }
+      });
+      // AUTO-RESET seluruh input & Kartu Dinamis ke 0 (Rp 0)
+      toolsState.bepForm = makeZeroBepForm();
+      toolsState.bepSaving = false;
+      global.I10Pos.toast('Simulasi BEP tersimpan! Form & kartu otomatis di-reset ke Rp 0.', 'success');
+      await loadBepList();
+    } catch (e) {
+      toolsState.bepSaving = false;
+      global.I10Pos.toast(e.message || 'Gagal menyimpan simulasi BEP.', 'error');
+      global.I10Pos.render();
+    }
+  }
 
+  function previewBep(idSim) {
+    const s = toolsState.bepList.find((x) => x.id_simulasi === idSim);
+    if (!s) return;
+    let rincian = [];
+    try { rincian = typeof s.rincian_hpp_json === 'string' ? JSON.parse(s.rincian_hpp_json) : (s.rincian_hpp_json || []); } catch (e) {}
+    const root = document.getElementById('pos-modal-root');
+    if (!root) return;
+    root.innerHTML = `
+      <div class="w-full max-w-md bg-white rounded-3xl overflow-hidden shadow-2xl">
+        <div class="pos-grad text-white p-4 flex items-center justify-between border-b-2 border-[#FFD700]">
+          <div><div class="text-[10px] font-black text-[#FFD700]">PREVIEW SIMULASI BEP</div><div class="text-sm font-black">${esc(s.nama_produk_simulasi)}</div></div>
+          <button type="button" onclick="window.I10Pos.closeModal()" class="w-8 h-8 rounded-xl bg-white/15 flex items-center justify-center cursor-pointer"><i class="fas fa-times"></i></button>
+        </div>
+        <div class="p-4 space-y-3 text-xs">
+          <div class="space-y-1 bg-slate-50 p-3 rounded-xl border">
+            <div class="font-extrabold text-[#000080] mb-1">Rincian HPP (${esc(rp(s.hpp_total_unit))}/unit):</div>
+            ${rincian.map((r) => `<div class="flex justify-between"><span>${esc(r.nama)}</span><strong>${esc(rp(r.biaya))}</strong></div>`).join('') || '<div class="text-slate-400">-</div>'}
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <div class="p-2.5 rounded-xl border">Harga Jual: <strong>${esc(rp(s.harga_jual_unit))}</strong></div>
+            <div class="p-2.5 rounded-xl border">Modal Tetap: <strong>${esc(rp(s.modal_biaya_tetap))}</strong></div>
+            <div class="p-2.5 rounded-xl border text-[#800000]">BEP: <strong>${s.bep_unit} unit (${esc(rp(s.bep_rupiah))})</strong></div>
+            <div class="p-2.5 rounded-xl border text-amber-800">Target/Hari: <strong>${s.target_harian_unit} unit (${esc(rp(s.target_harian_rupiah))})</strong></div>
+          </div>
+        </div>
+      </div>`;
+    root.classList.remove('hidden');
+  }
+
+  function editBep(idSim) {
+    const s = toolsState.bepList.find((x) => x.id_simulasi === idSim);
+    if (!s) return;
+    let rincian = [];
+    try { rincian = typeof s.rincian_hpp_json === 'string' ? JSON.parse(s.rincian_hpp_json) : []; } catch (e) {}
+    if (!Array.isArray(rincian) || rincian.length === 0) rincian = [{ nama: 'HPP Total', biaya: Number(s.hpp_total_unit) || 0 }];
+    toolsState.bepForm = {
+      id_simulasi: s.id_simulasi,
+      kategori: s.kategori || 'F&B',
+      nama_produk_simulasi: s.nama_produk_simulasi || '',
+      rincianHpp: rincian,
+      harga_jual_unit: Number(s.harga_jual_unit) || 0,
+      biaya_variabel_persen: Number(s.biaya_variabel_persen) || 0,
+      modal_biaya_tetap: Number(s.modal_biaya_tetap) || 0,
+      target_hari: Number(s.target_hari) || 30
+    };
+    global.I10Pos.toast(`Simulasi "${s.nama_produk_simulasi}" dimuat ke form edit.`, 'info');
+    global.I10Pos.render();
+  }
+
+  async function deleteBep(idSim) {
+    if (!global.confirm('Hapus simulasi BEP ' + idSim + '?')) return;
+    try {
+      await global.I10Pos.apiPost({ action: 'deleteBepSimulation', pin: global.I10Pos.getPin(), id_simulasi: idSim });
+      global.I10Pos.toast('Simulasi BEP dihapus.', 'success');
+      await loadBepList();
+    } catch (e) {
+      global.I10Pos.toast(e.message || 'Gagal menghapus simulasi BEP.', 'error');
+    }
+  }
+
+  async function toggleAllowDeleteBep(checked) {
+    try {
+      await global.I10Pos.apiPost({
+        action: 'saveMasterConfig',
+        pin: global.I10Pos.getPin(),
+        configs: { ALLOW_DELETE_BEP: checked ? 'true' : 'false' },
+        updated_by: 'ADMIN_POS'
+      });
+      toolsState.allowDeleteBep = Boolean(checked);
+      global.I10Pos.toast(`RBAC Hapus BEP ${checked ? 'DIAKTIFKAN' : 'DIKUNCI'}.`, 'success');
+      global.I10Pos.render();
+    } catch (e) {
+      global.I10Pos.toast(e.message || 'Gagal mengubah sakelar RBAC.', 'error');
+    }
+  }
+
+  async function submitStaff(ev) {
+    if (ev && ev.preventDefault) ev.preventDefault();
+    const g = (id) => String(((document.getElementById(id) || {}).value) || '').trim();
+    try {
+      await global.I10Pos.apiPost({
+        action: 'upsertStaffPos',
+        pin: global.I10Pos.getPin(),
+        staff: {
+          id_staf: g('stf-id'),
+          nama_lengkap: g('stf-nama'),
+          kta_atau_hp: g('stf-hp'),
+          role: g('stf-role'),
+          pin_akses: g('stf-pin'),
+          tarif_per_shift: parseRp(g('stf-tarif')),
+          persen_insentif: Number(g('stf-ins')) || 0,
+          status_aktif: g('stf-status')
+        }
+      });
+      global.I10Pos.toast('Akun staf berhasil disimpan!', 'success');
+      await loadStaffAndAdminData();
+    } catch (e) {
+      global.I10Pos.toast(e.message || 'Gagal menyimpan staf.', 'error');
+    }
+  }
+
+  async function previewBarokahan() {
+    const bf = toolsState.barokahanForm;
+    if (!bf.id_staf) { global.I10Pos.toast('Pilih staf terlebih dahulu.', 'warning'); return; }
+    try {
+      const res = await global.I10Pos.apiPost({
+        action: 'calculateBarokahanPreview',
+        pin: global.I10Pos.getPin(),
+        id_staf: bf.id_staf,
+        tgl_awal: bf.tgl_awal,
+        tgl_akhir: bf.tgl_akhir,
+        bonus_tambahan: bf.bonus_tambahan
+      });
+      toolsState.barokahanPreview = res.preview;
+      toolsState.recentSlips = res.recent_slips || [];
+      global.I10Pos.render();
+    } catch (e) {
+      global.I10Pos.toast(e.message || 'Gagal menghitung barokahan.', 'error');
+    }
+  }
+
+  async function saveBarokahanSlip() {
+    const bf = toolsState.barokahanForm;
+    if (!bf.id_staf) return;
+    try {
+      const res = await global.I10Pos.apiPost({
+        action: 'saveBarokahanSlip',
+        pin: global.I10Pos.getPin(),
+        id_staf: bf.id_staf,
+        tgl_awal: bf.tgl_awal,
+        tgl_akhir: bf.tgl_akhir,
+        bonus_tambahan: bf.bonus_tambahan,
+        status_bayar: 'DIBAYAR'
+      });
+      global.I10Pos.toast(`Slip ${res.slip.id_slip} tersimpan (${rp(res.slip.total_diterima)})!`, 'success');
+      await loadStaffAndAdminData();
+    } catch (e) {
+      global.I10Pos.toast(e.message || 'Gagal menyimpan slip barokahan.', 'error');
+    }
+  }
+
+  function decodeQrisImage(inputEl) {
+    const file = inputEl && inputEl.files && inputEl.files[0];
+    if (!file || typeof global.jsQR !== 'function') return;
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
       img.onload = () => {
-        const canvas = document.createElement('canvas');
-        const maxSide = 1200;
-        let w = img.width;
-        let h = img.height;
-        if (Math.max(w, h) > maxSide) {
-          const r = maxSide / Math.max(w, h);
-          w = Math.round(w * r);
-          h = Math.round(h * r);
-        }
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
+        const cv = document.createElement('canvas');
+        let w = img.width; let h = img.height;
+        if (Math.max(w, h) > 1200) { const r = 1200 / Math.max(w, h); w = Math.round(w * r); h = Math.round(h * r); }
+        cv.width = w; cv.height = h;
+        const ctx = cv.getContext('2d');
         ctx.drawImage(img, 0, 0, w, h);
-        const imageData = ctx.getImageData(0, 0, w, h);
-        const code = global.jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'attemptBoth' });
-
+        const code = global.jsQR(ctx.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: 'attemptBoth' });
         if (code && code.data) {
           toolsState.decodedQrisPayload = code.data.trim();
-          toolsState.qrisDecodeStatus = code.data.startsWith('000201')
-            ? 'Berhasil decode payload EMVCo QRIS valid (' + code.data.length + ' karakter)!'
-            : 'QR terbaca, namun pastikan berformat standar EMVCo QRIS (diawali 000201).';
+          toolsState.qrisDecodeStatus = 'Payload EMVCo QRIS terdeteksi (' + code.data.length + ' karakter)!';
           global.I10Pos.toast('QRIS berhasil di-decode dengan jsQR!', 'success');
         } else {
-          toolsState.qrisDecodeStatus = 'QR Code tidak terdeteksi. Pastikan gambar jelas & tidak terpotong.';
-          global.I10Pos.toast('Gagal mendeteksi QRIS pada gambar.', 'error');
+          toolsState.qrisDecodeStatus = 'QR tidak terdeteksi. Pastikan gambar jelas.';
+          global.I10Pos.toast('Gagal mendeteksi QRIS.', 'error');
         }
         global.I10Pos.render();
       };
@@ -297,122 +810,174 @@
   async function saveMasterQris() {
     const ta = document.getElementById('qris-payload-textarea');
     const payload = ta ? ta.value.trim() : toolsState.decodedQrisPayload;
-    if (!payload || !payload.startsWith('000201')) {
-      global.I10Pos.toast('Payload QRIS harus valid (diawali 000201).', 'warning');
-      return;
-    }
-    toolsState.qrisSaving = true;
-    global.I10Pos.render();
+    if (!payload || !payload.startsWith('000201')) { global.I10Pos.toast('Payload QRIS harus diawali 000201.', 'warning'); return; }
+    toolsState.qrisSaving = true; global.I10Pos.render();
     try {
-      await global.I10Pos.apiPost({
-        action: 'saveMasterConfig',
-        pin: global.I10Pos.getPin(),
-        configs: { MASTER_QRIS_PAYLOAD: payload },
-        updated_by: 'ADMIN_POS'
-      });
+      await global.I10Pos.apiPost({ action: 'saveMasterConfig', pin: global.I10Pos.getPin(), configs: { MASTER_QRIS_PAYLOAD: payload }, updated_by: 'ADMIN_POS' });
       toolsState.decodedQrisPayload = payload;
-      global.I10Pos.toast('MASTER_QRIS_PAYLOAD tersimpan & langsung aktif di I10-Store!', 'success');
-    } catch (e) {
-      global.I10Pos.toast(e.message || 'Gagal menyimpan MASTER_QRIS_PAYLOAD.', 'error');
-    }
-    toolsState.qrisSaving = false;
-    global.I10Pos.render();
+      global.I10Pos.toast('MASTER_QRIS_PAYLOAD tersimpan!', 'success');
+    } catch (e) { global.I10Pos.toast(e.message || 'Gagal simpan QRIS.', 'error'); }
+    toolsState.qrisSaving = false; global.I10Pos.render();
   }
 
   async function submitProduct(ev) {
     if (ev && ev.preventDefault) ev.preventDefault();
-    const g = (id) => String(((document.getElementById(id) || {}).value) || '').trim();
+    const pf = toolsState.prodForm;
+    const isFashion = pf.kategori === 'Fashion';
     try {
       const res = await global.I10Pos.apiPost({
         action: 'upsertProduct',
         pin: global.I10Pos.getPin(),
         product: {
-          product_id: g('adm-prod-id'),
-          nama_produk: g('adm-nama'),
-          kategori: g('adm-kat'),
-          deskripsi: g('adm-desc'),
-          foto_url: g('adm-foto'),
-          berat_gram_default: Number(g('adm-berat')) || 250,
-          is_aktif: Boolean((document.getElementById('adm-aktif') || {}).checked) ? 'YA' : 'TIDAK'
+          product_id: pf.product_id,
+          nama_produk: pf.nama_produk,
+          kategori: pf.kategori,
+          deskripsi: pf.deskripsi,
+          foto_url: pf.foto_url,
+          berat_gram_default: isFashion ? (Number(pf.berat_gram) || 250) : 0,
+          is_aktif: pf.is_aktif ? 'YA' : 'TIDAK',
+          id_pemilik: pf.id_pemilik,
+          nama_pemilik: pf.nama_pemilik || 'Usaha MQ12',
+          skema_bagi_hasil: pf.skema_bagi_hasil || 'MILIK_SENDIRI',
+          persen_pemilik: Number(pf.persen_pemilik) || 0
         },
         variants: [{
-          sku_id: g('adm-sku-id'),
-          nama_varian: g('adm-varian') || 'Reguler',
-          harga_jual: Number(g('adm-harga')) || 0,
-          hpp_weighted: Number(g('adm-hpp')) || 0,
-          stok_fisik: Number(g('adm-stok')) || 0,
-          stok_minimum: Number(g('adm-min')) || 5,
-          berat_gram: Number(g('adm-berat')) || 250,
-          is_aktif: Boolean((document.getElementById('adm-aktif') || {}).checked) ? 'YA' : 'TIDAK'
+          sku_id: pf.sku_id || makeAutoSkuId(pf.product_id, isFashion ? pf.nama_varian : 'REG'),
+          nama_varian: isFashion ? (pf.nama_varian || 'Reguler') : 'Reguler',
+          harga_jual: parseRp((document.getElementById('adm-harga') || {}).value),
+          hpp_weighted: parseRp((document.getElementById('adm-hpp') || {}).value),
+          stok_fisik: Number(pf.stok_fisik) || 0,
+          stok_minimum: Number(pf.stok_minimum) || 5,
+          berat_gram: isFashion ? (Number(pf.berat_gram) || 250) : 0,
+          is_aktif: pf.is_aktif ? 'YA' : 'TIDAK'
         }]
       });
-      global.I10Pos.toast(`Produk "${res.product.nama_produk}" berhasil disimpan & sinkron Firebase!`, 'success');
+      global.I10Pos.toast(`Produk "${res.product.nama_produk}" (${res.product.product_id}) tersimpan!`, 'success');
+      resetProdForm();
       await global.I10Pos.refreshDashboard(true);
     } catch (e) {
       global.I10Pos.toast(e.message || 'Gagal menyimpan produk.', 'error');
     }
   }
 
+  function resetProdForm() {
+    const kat = toolsState.prodForm.kategori || 'F&B';
+    const pid = genAutoProductId(kat);
+    toolsState.prodForm = {
+      isEdit: false, kategori: kat, product_id: pid, sku_id: makeAutoSkuId(pid, 'REG'),
+      nama_produk: '', nama_varian: 'Reguler', harga_jual: 0, hpp_weighted: 0,
+      stok_fisik: 10, stok_minimum: 5, berat_gram: 250, foto_url: '', deskripsi: '', is_aktif: true,
+      id_pemilik: '', nama_pemilik: 'Usaha MQ12', skema_bagi_hasil: 'MILIK_SENDIRI', persen_pemilik: 0
+    };
+    global.I10Pos.render();
+  }
+
   function fillEditSku(skuId) {
     const sku = (global.I10Pos.getState().skuCatalog || []).find((s) => s.sku_id === skuId);
     if (!sku) return;
-    const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
-    set('adm-prod-id', sku.product_id || '');
-    set('adm-sku-id', sku.sku_id || '');
-    set('adm-nama', sku.nama_produk || '');
-    set('adm-kat', sku.kategori || 'Fashion');
-    set('adm-varian', sku.nama_varian || 'Reguler');
-    set('adm-harga', sku.harga_jual || 0);
-    set('adm-stok', sku.stok_fisik || 0);
-    set('adm-min', sku.stok_minimum || 5);
-    global.I10Pos.toast(`Data SKU ${sku.sku_id} dimuat ke form edit.`, 'info');
+    toolsState.prodForm = Object.assign({}, toolsState.prodForm, {
+      isEdit: true,
+      product_id: sku.product_id,
+      sku_id: sku.sku_id,
+      nama_produk: sku.nama_produk || '',
+      kategori: ['F&B', 'Fashion', 'Jasa', 'Produk Digital'].includes(sku.kategori) ? sku.kategori : 'Fashion',
+      nama_varian: sku.nama_varian || 'Reguler',
+      harga_jual: Number(sku.harga_jual) || 0,
+      stok_fisik: Number(sku.stok_fisik) || 0,
+      stok_minimum: Number(sku.stok_minimum) || 5,
+      is_aktif: Boolean(sku.is_aktif)
+    });
+    global.I10Pos.toast(`SKU ${sku.sku_id} dimuat ke form edit.`, 'info');
+    global.I10Pos.render();
   }
 
   async function submitRestock(ev) {
     if (ev && ev.preventDefault) ev.preventDefault();
     const skuId = String(((document.getElementById('rst-sku-id') || {}).value) || '').trim();
     const qty = Number(((document.getElementById('rst-qty') || {}).value) || 0);
-    const harga = Number(((document.getElementById('rst-harga') || {}).value) || 0);
+    const harga = parseRp((document.getElementById('rst-harga') || {}).value);
     const ket = String(((document.getElementById('rst-ket') || {}).value) || '').trim();
-    if (!skuId || qty <= 0) {
-      global.I10Pos.toast('Pilih SKU dan masukkan qty masuk > 0.', 'warning');
-      return;
-    }
+    if (!skuId || qty <= 0) { global.I10Pos.toast('Pilih SKU & qty > 0.', 'warning'); return; }
     try {
       const res = await global.I10Pos.apiPost({
-        action: 'restockWeightedHpp',
-        pin: global.I10Pos.getPin(),
-        sku_id: skuId,
-        qty_masuk: qty,
-        harga_beli_satuan: harga,
-        keterangan: ket || 'Restock dari I10-Pos'
+        action: 'restockWeightedHpp', pin: global.I10Pos.getPin(),
+        sku_id: skuId, qty_masuk: qty, harga_beli_satuan: harga, keterangan: ket || 'Restock dari I10-Pos'
       });
-      global.I10Pos.toast(`Restock sukses! Stok baru: ${res.stok_fisik_sesudah} | Weighted HPP baru: ${rp(res.hpp_sesudah)}`, 'success');
+      global.I10Pos.toast(`Restock sukses! Stok: ${res.stok_fisik_sesudah} | HPP baru: ${rp(res.hpp_sesudah)}`, 'success');
       await global.I10Pos.refreshDashboard(true);
-    } catch (e) {
-      global.I10Pos.toast(e.message || 'Gagal restock.', 'error');
-    }
+    } catch (e) { global.I10Pos.toast(e.message || 'Gagal restock.', 'error'); }
   }
 
   async function syncAllFirebase() {
-    global.I10Pos.toast('Menyinkronkan seluruh database ke Firebase...', 'info');
+    global.I10Pos.toast('Menyinkronkan ke Firebase...', 'info');
     try {
       const res = await global.I10Pos.apiPost({ action: 'syncAllToFirebase', pin: global.I10Pos.getPin() });
-      global.I10Pos.toast(`Sinkronisasi selesai (${res.synced_counts.products} produk, ${res.synced_counts.skus} SKU, ${res.synced_counts.orders_live} order live).`, 'success');
-    } catch (e) {
-      global.I10Pos.toast(e.message || 'Gagal sinkronisasi Firebase.', 'error');
-    }
+      global.I10Pos.toast(`Sync OK (${res.synced_counts.products} produk, ${res.synced_counts.skus} SKU).`, 'success');
+    } catch (e) { global.I10Pos.toast(e.message || 'Gagal sync.', 'error'); }
   }
 
   global.I10PosTools = {
     renderAdminPanel,
-    setSubTab: (t) => { toolsState.subTab = t; global.I10Pos.render(); },
-    updateCalc: (k, v) => { toolsState.calc[k] = Number(v) || 0; global.I10Pos.render(); },
+    onOpenAdminTab: () => {
+      if (toolsState.subTab === 'calculator') loadBepList();
+      else if (toolsState.subTab === 'staff' || !toolsState.staffLoaded) loadStaffAndAdminData();
+    },
+    setSubTab: (t) => {
+      toolsState.subTab = t;
+      global.I10Pos.render();
+      if (t === 'calculator') loadBepList();
+      else if (t === 'staff') loadStaffAndAdminData();
+    },
+    onProdCategoryChange: (kat) => {
+      toolsState.prodForm.kategori = kat;
+      if (!toolsState.prodForm.isEdit) {
+        toolsState.prodForm.product_id = genAutoProductId(kat);
+        toolsState.prodForm.sku_id = makeAutoSkuId(toolsState.prodForm.product_id, kat === 'Fashion' ? toolsState.prodForm.nama_varian : 'REG');
+      }
+      global.I10Pos.render();
+    },
+    onProdVarianInput: (val) => {
+      toolsState.prodForm.nama_varian = val;
+      if (!toolsState.prodForm.isEdit) {
+        toolsState.prodForm.sku_id = makeAutoSkuId(toolsState.prodForm.product_id, val);
+        const skuEl = document.getElementById('adm-sku-id');
+        if (skuEl) skuEl.value = toolsState.prodForm.sku_id;
+      }
+    },
+    setProdField: (k, v) => { toolsState.prodForm[k] = v; },
+    resetProdForm,
+    fillEditSku,
+    submitProduct,
+    submitRestock,
+    // BEP actions
+    setBepField: (k, v) => { toolsState.bepForm[k] = v; global.I10Pos.render(); },
+    setBepFieldSilent: (k, v) => { toolsState.bepForm[k] = v; },
+    onBepMoney: (k, raw) => { toolsState.bepForm[k] = parseRp(raw); updateBepDynamicCardLive(); },
+    onBepNumber: (k, raw) => { toolsState.bepForm[k] = Number(raw) || 0; updateBepDynamicCardLive(); },
+    addHppComponent: () => { toolsState.bepForm.rincianHpp.push({ nama: '', biaya: 0 }); global.I10Pos.render(); },
+    removeHppComp: (idx) => {
+      if (toolsState.bepForm.rincianHpp.length > 1) toolsState.bepForm.rincianHpp.splice(idx, 1);
+      else toolsState.bepForm.rincianHpp[0] = { nama: '', biaya: 0 };
+      global.I10Pos.render();
+    },
+    updateHppCompName: (idx, v) => { if (toolsState.bepForm.rincianHpp[idx]) toolsState.bepForm.rincianHpp[idx].nama = v; },
+    updateHppCompCost: (idx, raw) => { if (toolsState.bepForm.rincianHpp[idx]) toolsState.bepForm.rincianHpp[idx].biaya = parseRp(raw); updateBepDynamicCardLive(); },
+    resetBepForm: () => { toolsState.bepForm = makeZeroBepForm(); global.I10Pos.render(); },
+    saveBepSimulation,
+    loadBepList,
+    previewBep,
+    editBep,
+    deleteBep,
+    // QRIS
     decodeQrisImage,
     saveMasterQris,
-    submitProduct,
-    fillEditSku,
-    submitRestock,
+    // Staff, Barokahan & RBAC
+    loadStaffAndAdminData,
+    toggleAllowDeleteBep,
+    submitStaff,
+    setBarField: (k, v) => { toolsState.barokahanForm[k] = v; },
+    previewBarokahan,
+    saveBarokahanSlip,
     syncAllFirebase
   };
 })(window);

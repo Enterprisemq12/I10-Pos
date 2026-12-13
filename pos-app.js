@@ -27,16 +27,21 @@
   };
   const SS_PIN = 'i10_pos_session_pin';
   const SS_ROLE = 'i10_pos_session_role';
+  const SS_ID_STAF = 'i10_pos_session_id_staf';
+  const SS_NAMA_STAF = 'i10_pos_session_nama_staf';
 
   const CHAT_CATS = ['Jasa', 'F&B', 'Fashion', 'Produk Digital'];
 
   const state = {
     authenticated: false,
     role: '', // KASIR | ADMIN
+    idStaf: '',
+    namaStaf: '',
     pinInput: '',
     pinLoading: false,
     pinError: '',
     kasirNama: '',
+    presenceRef: null,
     tab: 'queue', // queue | pos | shift | chat | admin
     fbConnected: false,
     config: {},
@@ -71,9 +76,53 @@
     return String(s == null ? '' : s)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
-  function rp(v) {
-    return 'Rp ' + Math.round(Number(v) || 0).toLocaleString('id-ID');
+  function formatRupiah(n) {
+    return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(Math.round(Number(n) || 0));
   }
+  function parseRupiah(val) {
+    return Number(String(val || '').replace(/[^\d-]/g, '')) || 0;
+  }
+  function formatThousands(val) {
+    const num = Math.max(0, Math.round(parseRupiah(val)));
+    return num === 0 ? '0' : num.toLocaleString('id-ID');
+  }
+  function formatRpInputLive(inputEl) {
+    if (!inputEl) return 0;
+    const raw = String(inputEl.value || '');
+    const selStart = typeof inputEl.selectionStart === 'number' ? inputEl.selectionStart : raw.length;
+    const digitsBeforeCursor = raw.slice(0, selStart).replace(/[^\d]/g, '').length;
+    const allDigits = raw.replace(/[^\d]/g, '');
+    const numericVal = allDigits ? Number(allDigits) : 0;
+    const formatted = allDigits ? numericVal.toLocaleString('id-ID') : '';
+    if (inputEl.value !== formatted) {
+      inputEl.value = formatted;
+      let newPos = 0;
+      let seenDigits = 0;
+      while (newPos < formatted.length && seenDigits < digitsBeforeCursor) {
+        if (/\d/.test(formatted[newPos])) seenDigits++;
+        newPos++;
+      }
+      try { inputEl.setSelectionRange(newPos, newPos); } catch (e) {}
+    }
+    return numericVal;
+  }
+  function rpInputHtml(id, val, opts) {
+    const o = opts || {};
+    const formatted = (Number(val) || 0) > 0 ? Math.round(Number(val)).toLocaleString('id-ID') : (o.zeroEmpty ? '' : '0');
+    const extraOnInput = o.oninput ? (';' + o.oninput) : '';
+    return `<div class="flex items-center rounded-xl border ${o.borderCls || 'border-slate-200 bg-slate-50'} overflow-hidden focus-within:ring-2 focus-within:ring-[#800000]">` +
+      `<span class="px-2.5 py-2 bg-slate-200/70 text-[11px] font-black text-[#000080] select-none shrink-0">Rp</span>` +
+      `<input type="text" inputmode="numeric" ${id ? `id="${esc(id)}"` : ''} value="${esc(formatted)}" placeholder="${esc(o.placeholder || '0')}" oninput="window.formatRpInputLive(this)${extraOnInput}" class="w-full min-w-0 px-2.5 py-2 bg-transparent ${o.inputCls || 'text-xs font-extrabold text-slate-900'} focus:outline-none" />` +
+    `</div>`;
+  }
+  function rp(v) {
+    return formatRupiah(v);
+  }
+  global.formatRupiah = formatRupiah;
+  global.parseRupiah = parseRupiah;
+  global.formatThousands = formatThousands;
+  global.formatRpInputLive = formatRpInputLive;
+  global.rpInputHtml = rpInputHtml;
   function fbSafeKey(k) {
     return String(k || 'unknown').trim().replace(/[.#$\[\]\/]/g, '_');
   }
@@ -150,6 +199,9 @@
 
     db.ref('.info/connected').on('value', (snap) => {
       state.fbConnected = Boolean(snap.val());
+      if (state.fbConnected && state.authenticated) {
+        registerStaffPresence();
+      }
       if (state.authenticated) render();
     });
 
@@ -193,6 +245,34 @@
     render();
   }
 
+  function registerStaffPresence() {
+    if (!db || !state.authenticated) return;
+    const sid = fbSafeKey(state.idStaf || ('STAFF_' + state.role));
+    try {
+      if (state.presenceRef) state.presenceRef.onDisconnect().cancel();
+      const ref = db.ref('usaha_mq12/active_staff/' + sid);
+      state.presenceRef = ref;
+      ref.onDisconnect().remove();
+      ref.set({
+        id_staf: state.idStaf || sid,
+        nama_staf: state.namaStaf || state.kasirNama || state.role,
+        role: state.role,
+        online: true,
+        last_seen: Date.now()
+      });
+    } catch (e) {}
+  }
+
+  function clearStaffPresence() {
+    try {
+      if (state.presenceRef) {
+        state.presenceRef.onDisconnect().cancel();
+        state.presenceRef.remove();
+        state.presenceRef = null;
+      }
+    } catch (e) {}
+  }
+
   async function submitPinLogin() {
     if (!state.pinInput || state.pinLoading) return;
     state.pinLoading = true;
@@ -207,15 +287,23 @@
         render();
         return;
       }
+      const idStaf = String(res.id_staf || ('MASTER_' + res.role));
+      const namaStaf = String(res.nama_staf || (res.role === 'ADMIN' ? 'Admin Usaha' : 'Kasir MQ12'));
       sessionStorage.setItem(SS_PIN, state.pinInput);
       sessionStorage.setItem(SS_ROLE, res.role);
+      sessionStorage.setItem(SS_ID_STAF, idStaf);
+      sessionStorage.setItem(SS_NAMA_STAF, namaStaf);
       state.authenticated = true;
       state.role = res.role;
+      state.idStaf = idStaf;
+      state.namaStaf = namaStaf;
       state.activeShift = res.active_shift || null;
       state.pinInput = '';
       state.pinLoading = false;
-      state.kasirNama = localStorage.getItem(LS.KASIR_NAME) || (res.role === 'ADMIN' ? 'Admin Usaha' : 'Kasir MQ12');
-      toast(`Login berhasil sebagai ${res.role}!`, 'success');
+      state.kasirNama = namaStaf;
+      localStorage.setItem(LS.KASIR_NAME, namaStaf);
+      registerStaffPresence();
+      toast(`Login berhasil: ${namaStaf} (${res.role})`, 'success');
       await refreshDashboard(true);
     } catch (e) {
       state.pinLoading = false;
@@ -225,10 +313,15 @@
   }
 
   function logoutPos() {
+    clearStaffPresence();
     sessionStorage.removeItem(SS_PIN);
     sessionStorage.removeItem(SS_ROLE);
+    sessionStorage.removeItem(SS_ID_STAF);
+    sessionStorage.removeItem(SS_NAMA_STAF);
     state.authenticated = false;
     state.role = '';
+    state.idStaf = '';
+    state.namaStaf = '';
     state.pinInput = '';
     render();
     toast('Sesi POS dikunci.', 'info');
@@ -435,7 +528,7 @@
       <div class="c" style="font-size:10px">${esc(r.waktu)}</div>
       <div class="c" style="font-size:10px">${esc(r.order_id)} | Kasir: ${esc(r.kasir)}</div>
       <hr>
-      ${r.items.map((it) => `<div>${esc(it.nama)}</div><div class="r"><span>${it.qty} x ${it.harga.toLocaleString('id-ID')}</span><span>${it.sub.toLocaleString('id-ID')}</span></div>`).join('')}
+      ${r.items.map((it) => `<div>${esc(it.nama)}</div><div class="r"><span>${it.qty} x ${esc(formatRupiah(it.harga))}</span><span>${esc(formatRupiah(it.sub))}</span></div>`).join('')}
       <hr>
       <div class="r"><span>Subtotal</span><span>${rp(r.subtotal)}</span></div>
       ${r.diskon ? `<div class="r"><span>Diskon</span><span>-${rp(r.diskon)}</span></div>` : ''}
@@ -452,14 +545,14 @@
   async function manageShift(mode) {
     try {
       if (mode === 'OPEN') {
-        const nama = String(((document.getElementById('sh-nama') || {}).value) || state.kasirNama || state.role).trim();
-        const saldo = Number(((document.getElementById('sh-saldo-awal') || {}).value) || 0);
+        const nama = String(((document.getElementById('sh-nama') || {}).value) || state.namaStaf || state.kasirNama || state.role).trim();
+        const saldo = parseRupiah((document.getElementById('sh-saldo-awal') || {}).value);
         localStorage.setItem(LS.KASIR_NAME, nama);
         state.kasirNama = nama;
         await apiPost({ action: 'manageShiftPos', pin: getPin(), mode: 'OPEN', kasir_nama: nama, saldo_awal_tunai: saldo });
         toast('Shift kasir berhasil DIBUKA!', 'success');
       } else if (mode === 'CLOSE') {
-        const aktual = Number(((document.getElementById('sh-saldo-aktual') || {}).value) || 0);
+        const aktual = parseRupiah((document.getElementById('sh-saldo-aktual') || {}).value);
         const cat = String(((document.getElementById('sh-catatan') || {}).value) || '').trim();
         const res = await apiPost({ action: 'manageShiftPos', pin: getPin(), mode: 'CLOSE', saldo_akhir_aktual: aktual, catatan_shift: cat });
         toast(`Shift ditutup! Selisih kas: ${rp(res.shift.selisih_kas)}`, 'success');
@@ -688,8 +781,8 @@
             </div>
 
             <div class="grid grid-cols-2 gap-2 pt-2 border-t border-slate-100">
-              <input type="text" value="${esc(state.posCustomerName)}" oninput="window.I10Pos.setPosField('posCustomerName', this.value)" placeholder="Nama Pembeli (opsional)" class="px-2.5 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
-              <input type="number" min="0" step="500" value="${state.posDiskon}" oninput="window.I10Pos.setPosField('posDiskon', Number(this.value)||0)" placeholder="Diskon (Rp)" class="px-2.5 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+              <input type="text" value="${esc(state.posCustomerName)}" oninput="window.I10Pos.setPosFieldSilent('posCustomerName', this.value)" placeholder="Nama Pembeli (opsional)" class="px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold" />
+              ${rpInputHtml('pos-diskon-inp', state.posDiskon, { placeholder: 'Diskon', oninput: "window.I10Pos.onPosMoneyInput('posDiskon', this.value)" })}
             </div>
 
             <div class="grid grid-cols-3 gap-1.5">
@@ -698,7 +791,7 @@
 
             ${state.posPaymentMethod === 'TUNAI' ? `
               <div class="space-y-1.5">
-                <input type="number" min="0" step="1000" value="${state.posCashReceived || ''}" oninput="window.I10Pos.setPosField('posCashReceived', Number(this.value)||0)" placeholder="Uang Tunai Diterima (Rp)" class="w-full px-3 py-2 rounded-xl bg-amber-50 border border-amber-300 text-sm font-black text-[#000080]" />
+                ${rpInputHtml('pos-cash-inp', state.posCashReceived, { zeroEmpty: true, placeholder: 'Uang Tunai Diterima', borderCls: 'border-amber-300 bg-amber-50', inputCls: 'text-sm font-black text-[#000080]', oninput: "window.I10Pos.onPosMoneyInput('posCashReceived', this.value)" })}
                 <div class="flex flex-wrap gap-1.5">
                   ${[t.total, 20000, 50000, 100000].map((v) => `<button type="button" onclick="window.I10Pos.setPosField('posCashReceived', ${v})" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-[10px] font-extrabold cursor-pointer">${esc(rp(v))}</button>`).join('')}
                 </div>
@@ -707,8 +800,8 @@
           </div>
 
           <div class="space-y-2 pt-2 border-t border-slate-200">
-            <div class="flex justify-between text-sm font-black text-[#800000]"><span>TOTAL BAYAR</span><span>${esc(rp(t.total))}</span></div>
-            ${state.posPaymentMethod === 'TUNAI' ? `<div class="flex justify-between text-xs font-extrabold text-emerald-700"><span>Kembalian</span><span>${esc(rp(t.change))}</span></div>` : ''}
+            <div class="flex justify-between text-sm font-black text-[#800000]"><span>TOTAL BAYAR</span><span id="pos-total-display">${esc(rp(t.total))}</span></div>
+            ${state.posPaymentMethod === 'TUNAI' ? `<div class="flex justify-between text-xs font-extrabold text-emerald-700"><span>Kembalian</span><span id="pos-change-display">${esc(rp(t.change))}</span></div>` : ''}
             <button type="button" ${!state.posCart.length || state.posSubmitting ? 'disabled' : ''} onclick="window.I10Pos.submitPosDirectSale()" class="w-full py-3 rounded-2xl pos-grad text-[#FFD700] text-xs sm:text-sm font-black border-2 border-[#FFD700] shadow-lg cursor-pointer disabled:opacity-45">
               <i class="fas ${state.posSubmitting ? 'fa-spinner fa-spin' : 'fa-receipt'} mr-1.5"></i>${state.posSubmitting ? 'Menyimpan...' : 'Bayar & Cetak Struk'}
             </button>
@@ -731,8 +824,8 @@
 
         ${!sh ? `
           <div class="space-y-3">
-            <div><label class="block text-[11px] font-bold text-slate-600 mb-1">Nama Kasir</label><input type="text" id="sh-nama" value="${esc(state.kasirNama)}" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 border text-xs font-bold" /></div>
-            <div><label class="block text-[11px] font-bold text-slate-600 mb-1">Saldo Awal Laci Tunai (Rp)</label><input type="number" id="sh-saldo-awal" min="0" step="10000" value="200000" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 border text-xs font-bold" /></div>
+            <div><label class="block text-[11px] font-bold text-slate-600 mb-1">Nama Kasir</label><input type="text" id="sh-nama" value="${esc(state.namaStaf || state.kasirNama)}" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 border text-xs font-bold" /></div>
+            <div><label class="block text-[11px] font-bold text-slate-600 mb-1">Saldo Awal Laci Tunai</label>${rpInputHtml('sh-saldo-awal', 200000)}</div>
             <button type="button" onclick="window.I10Pos.manageShift('OPEN')" class="w-full py-3 rounded-xl pos-grad text-[#FFD700] text-xs font-black border border-[#FFD700] cursor-pointer">Buka Shift Kasir Sekarang</button>
           </div>
         ` : `
@@ -745,7 +838,7 @@
             <div class="flex justify-between text-sm font-black text-[#000080] pt-1.5 border-t border-slate-200"><span>Saldo Akhir Sistem (Tunai)</span><span>${esc(rp(sh.saldo_akhir_sistem))}</span></div>
           </div>
           <div class="space-y-2.5">
-            <div><label class="block text-[11px] font-bold text-slate-600 mb-1">Uang Tunai Aktual di Laci (Rp)</label><input type="number" id="sh-saldo-aktual" min="0" value="${sh.saldo_akhir_sistem || 0}" class="w-full px-3 py-2.5 rounded-xl bg-amber-50 border border-amber-300 text-sm font-black" /></div>
+            <div><label class="block text-[11px] font-bold text-slate-600 mb-1">Uang Tunai Aktual di Laci</label>${rpInputHtml('sh-saldo-aktual', sh.saldo_akhir_sistem || 0, { borderCls: 'border-amber-300 bg-amber-50', inputCls: 'text-sm font-black text-[#000080]' })}</div>
             <input type="text" id="sh-catatan" placeholder="Catatan tutup kasir (opsional)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
             <button type="button" onclick="window.I10Pos.manageShift('CLOSE')" class="w-full py-3 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-xs font-black cursor-pointer">Tutup Shift &amp; Hitung Selisih Kas</button>
           </div>
@@ -845,11 +938,11 @@
           <div class="flex items-center gap-2.5 min-w-0">
             <div class="w-9 h-9 rounded-xl bg-white/15 border border-[#FFD700]/60 flex items-center justify-center font-black text-xs text-[#FFD700]">POS</div>
             <div class="min-w-0">
-              <div class="flex items-center gap-2">
-                <span class="text-sm font-black truncate">I10 POS • MQ12</span>
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="text-sm font-black truncate">I10 POS • ${esc(state.namaStaf || state.kasirNama || 'MQ12')}</span>
                 <span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-[#FFD700] text-[#000080]">${esc(state.role)}</span>
               </div>
-              <div class="text-[10px] text-amber-100/85">${state.fbConnected ? '● Firebase Live' : '○ Menyambungkan...'} &bull; ${state.activeShift ? 'Shift Aktif' : 'Shift Tutup'}</div>
+              <div class="text-[10px] text-amber-100/85">${state.fbConnected ? '● Staf Online Live' : '○ Menyambungkan...'} &bull; ${state.activeShift ? 'Shift Aktif' : 'Shift Tutup'}</div>
             </div>
           </div>
           <div class="flex items-center gap-2">
@@ -875,7 +968,9 @@
   function init() {
     const savedPin = getPin();
     const savedRole = sessionStorage.getItem(SS_ROLE);
-    state.kasirNama = localStorage.getItem(LS.KASIR_NAME) || '';
+    const savedIdStaf = sessionStorage.getItem(SS_ID_STAF) || '';
+    const savedNamaStaf = sessionStorage.getItem(SS_NAMA_STAF) || '';
+    state.kasirNama = savedNamaStaf || localStorage.getItem(LS.KASIR_NAME) || '';
     try { state.lastReceipt = JSON.parse(localStorage.getItem(LS.LAST_RECEIPT) || 'null'); } catch (e) {}
 
     initFirebase();
@@ -883,6 +978,9 @@
     if (savedPin && savedRole) {
       state.authenticated = true;
       state.role = savedRole;
+      state.idStaf = savedIdStaf || ('MASTER_' + savedRole);
+      state.namaStaf = savedNamaStaf || state.kasirNama || savedRole;
+      registerStaffPresence();
       refreshDashboard(true);
     } else {
       render();
@@ -905,7 +1003,13 @@
     pressPinDigit,
     submitPinLogin,
     logoutPos,
-    setTab: (t) => { state.tab = t; render(); },
+    setTab: (t) => {
+      state.tab = t;
+      render();
+      if (t === 'admin' && global.I10PosTools && typeof global.I10PosTools.onOpenAdminTab === 'function') {
+        global.I10PosTools.onOpenAdminTab();
+      }
+    },
     refreshDashboard,
     openProofModal,
     closeModal,
@@ -915,6 +1019,15 @@
     setPosSearch: (v) => { state.posSearch = v; render(); },
     setPosCat: (v) => { state.posCat = v; render(); },
     setPosField: (k, v) => { state[k] = v; render(); },
+    setPosFieldSilent: (k, v) => { state[k] = v; },
+    onPosMoneyInput: (k, rawVal) => {
+      state[k] = parseRupiah(rawVal);
+      const t = getPosTotal();
+      const totEl = document.getElementById('pos-total-display');
+      const chgEl = document.getElementById('pos-change-display');
+      if (totEl) totEl.textContent = formatRupiah(t.total);
+      if (chgEl) chgEl.textContent = formatRupiah(t.change);
+    },
     addPosItem,
     updatePosQty,
     submitPosDirectSale,
