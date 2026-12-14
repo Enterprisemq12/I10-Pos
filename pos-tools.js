@@ -244,7 +244,7 @@
       { id: 'catalog', label: 'CRUD Produk', icon: 'fa-box-open', perm: 'POS_CATALOG_COURIER' },
       { id: 'restock', label: 'Restock HPP', icon: 'fa-cubes-stacked', perm: 'POS_CATALOG_COURIER' },
       { id: 'calculator', label: 'Kalkulator HPP & BEP', icon: 'fa-calculator', perm: 'POS_FINANCE_BAROKAHAN' },
-      { id: 'banner', label: 'Banner Store', icon: 'fa-bullhorn', perm: 'POS_STORE_THEME_FLOW' },
+      { id: 'banner', label: 'Banner & Alur Store', icon: 'fa-bullhorn', perm: 'POS_STORE_THEME_FLOW' },
       { id: 'theme', label: 'Tema Store', icon: 'fa-palette', perm: 'POS_STORE_THEME_FLOW' },
       { id: 'qris', label: 'Master QRIS', icon: 'fa-qrcode', perm: 'POS_STORE_THEME_FLOW' },
       { id: 'staff', label: 'Staf, Barokahan & Audit', icon: 'fa-users-gear', perm: 'POS_FINANCE_BAROKAHAN' }
@@ -517,57 +517,103 @@
       </div>`;
   }
 
+  function parseStoreFlowConfig(cfg) {
+    let parsed = null;
+    if (cfg && cfg.STORE_FLOW_CONFIG) {
+      if (typeof cfg.STORE_FLOW_CONFIG === 'object') parsed = cfg.STORE_FLOW_CONFIG;
+      else { try { parsed = JSON.parse(String(cfg.STORE_FLOW_CONFIG)); } catch (e) { parsed = null; } }
+    }
+    return {
+      show_dummy_preview: !(parsed && parsed.show_dummy_preview === false),
+      require_email_otp: !(parsed && parsed.require_email_otp === false)
+    };
+  }
+
   function renderBannerSettings(ctx) {
     const cfg = (ctx && ctx.config) || {};
+    const flow = parseStoreFlowConfig(cfg);
     const text = cfg.ANNOUNCEMENT_BANNER || 'Selamat datang di Ekosistem Usaha & POS MQ12!';
     const hours = cfg.JAM_OPERASIONAL || '08:00 - 21:00 WIB';
     const status = String(cfg.STATUS_TOKO || 'BUKA').toUpperCase();
     const imgUrl = String(cfg.HERO_BANNER_IMAGE_URL || '').trim();
     return `
-      <div class="max-w-2xl bg-white rounded-3xl p-5 border border-slate-200 shadow-xs space-y-4">
-        <div>
-          <h3 class="text-sm font-black text-[#000080]"><i class="fas fa-bullhorn text-[#800000] mr-1.5"></i>Pengaturan Hero Promo Banner I10-Store</h3>
-          <p class="text-[11px] text-slate-500 mt-0.5">Perubahan langsung tersinkron ke Firebase <code>/usaha_mq12/public/config</code> dan tampil realtime di etalase I10-Store.</p>
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <!-- PANEL 1: KONTROL ALUR & HIDE/UNHIDE I10-STORE -->
+        <div class="lg:col-span-5 bg-white rounded-3xl p-5 border border-slate-200 shadow-xs space-y-4 self-start">
+          <div>
+            <h3 class="text-sm font-black text-[#000080]"><i class="fas fa-sliders text-[#800000] mr-1.5"></i>Kontrol Alur &amp; Hide/Unhide I10-Store</h3>
+            <p class="text-[11px] text-slate-500 mt-0.5">Sakelar global <code>STORE_FLOW_CONFIG</code> tersinkron real-time ke seluruh pengunjung I10-Store.</p>
+          </div>
+
+          <div class="p-3.5 rounded-2xl border ${flow.show_dummy_preview ? 'bg-amber-50/70 border-amber-300' : 'bg-slate-50 border-slate-200'} flex items-center justify-between gap-3">
+            <div>
+              <div class="text-xs font-black text-[#000080]">Tampilkan Data Dummy Preview</div>
+              <div class="text-[10px] text-slate-600 mt-0.5">Key: <code>show_dummy_preview</code>. Matikan secara permanen dalam 1 klik setelah katalog produk asli siap dipasarkan.</div>
+            </div>
+            <label class="inline-flex items-center cursor-pointer shrink-0">
+              <input type="checkbox" class="sr-only" ${flow.show_dummy_preview ? 'checked' : ''} onchange="window.I10PosTools.toggleStoreFlowFlag('show_dummy_preview', this.checked)" />
+              <span class="w-11 h-6 rounded-full px-0.5 flex items-center transition-all ${flow.show_dummy_preview ? 'bg-[#800000] justify-end' : 'bg-slate-300 justify-start'}"><span class="w-5 h-5 rounded-full bg-white shadow"></span></span>
+            </label>
+          </div>
+
+          <div class="p-3.5 rounded-2xl border ${flow.require_email_otp ? 'bg-emerald-50/70 border-emerald-200' : 'bg-slate-50 border-slate-200'} flex items-center justify-between gap-3">
+            <div>
+              <div class="text-xs font-black text-[#000080]">Wajibkan OTP Email saat Daftar</div>
+              <div class="text-[10px] text-slate-600 mt-0.5">Key: <code>require_email_otp</code>. Jika dimatikan, pendaftaran pelanggan langsung buat PIN tanpa OTP email.</div>
+            </div>
+            <label class="inline-flex items-center cursor-pointer shrink-0">
+              <input type="checkbox" class="sr-only" ${flow.require_email_otp ? 'checked' : ''} onchange="window.I10PosTools.toggleStoreFlowFlag('require_email_otp', this.checked)" />
+              <span class="w-11 h-6 rounded-full px-0.5 flex items-center transition-all ${flow.require_email_otp ? 'bg-[#000080] justify-end' : 'bg-slate-300 justify-start'}"><span class="w-5 h-5 rounded-full bg-white shadow"></span></span>
+            </label>
+          </div>
         </div>
 
-        <!-- Live Preview Mini -->
-        <div class="rounded-2xl p-4 text-white pos-grad border-b-2 border-[#FFD700] relative overflow-hidden">
-          ${imgUrl ? `<img src="${esc(imgUrl)}" alt="Preview Banner" onerror="this.remove()" class="absolute inset-0 w-full h-full object-cover opacity-30 pointer-events-none" />` : ''}
-          <div class="relative z-10 space-y-1">
-            <div class="flex items-center gap-1.5">
-              <span class="px-2 py-0.5 rounded-full bg-[#FFD700] text-[#000080] text-[9px] font-black">PREVIEW HERO BANNER</span>
-              <span class="px-2 py-0.5 rounded-full text-[9px] font-black ${status === 'BUKA' ? 'bg-emerald-500/30 text-emerald-100' : 'bg-rose-500/40 text-rose-100'}">${esc(status)}</span>
-            </div>
-            <div class="text-sm font-black">${esc(text)}</div>
-            <div class="text-[11px] text-amber-100/90"><i class="fas fa-clock text-[#FFD700] mr-1"></i>${esc(hours)}</div>
+        <!-- PANEL 2: HERO PROMO BANNER -->
+        <div class="lg:col-span-7 bg-white rounded-3xl p-5 border border-slate-200 shadow-xs space-y-4">
+          <div>
+            <h3 class="text-sm font-black text-[#000080]"><i class="fas fa-bullhorn text-[#800000] mr-1.5"></i>Pengaturan Hero Promo Banner I10-Store</h3>
+            <p class="text-[11px] text-slate-500 mt-0.5">Perubahan langsung tersinkron ke Firebase <code>/usaha_mq12/public/config</code> dan tampil realtime di etalase I10-Store.</p>
           </div>
-        </div>
 
-        <form onsubmit="window.I10PosTools.saveHeroBanner(event)" class="space-y-3">
-          <div>
-            <label class="block text-[11px] font-extrabold text-[#000080] mb-1">Teks Promo Utama (ANNOUNCEMENT_BANNER) *</label>
-            <input type="text" id="pos-bn-text" required value="${esc(text)}" placeholder="Contoh: Promo Spesial Jumat Berkah! Diskon Makanan..." class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
-          </div>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label class="block text-[11px] font-extrabold text-[#000080] mb-1">Jam Operasional (JAM_OPERASIONAL)</label>
-              <input type="text" id="pos-bn-hours" value="${esc(hours)}" placeholder="08:00 - 21:00 WIB" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
-            </div>
-            <div>
-              <label class="block text-[11px] font-extrabold text-[#000080] mb-1">Status Toko (STATUS_TOKO)</label>
-              <select id="pos-bn-status" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold">
-                ${['BUKA', 'TUTUP', 'LIBUR'].map((sv) => `<option value="${sv}" ${status === sv ? 'selected' : ''}>${sv}</option>`).join('')}
-              </select>
+          <!-- Live Preview Mini -->
+          <div class="rounded-2xl p-4 text-white pos-grad border-b-2 border-[#FFD700] relative overflow-hidden">
+            ${imgUrl ? `<img src="${esc(imgUrl)}" alt="Preview Banner" onerror="this.remove()" class="absolute inset-0 w-full h-full object-cover opacity-30 pointer-events-none" />` : ''}
+            <div class="relative z-10 space-y-1">
+              <div class="flex items-center gap-1.5">
+                <span class="px-2 py-0.5 rounded-full bg-[#FFD700] text-[#000080] text-[9px] font-black">PREVIEW HERO BANNER</span>
+                <span class="px-2 py-0.5 rounded-full text-[9px] font-black ${status === 'BUKA' ? 'bg-emerald-500/30 text-emerald-100' : 'bg-rose-500/40 text-rose-100'}">${esc(status)}</span>
+              </div>
+              <div class="text-sm font-black">${esc(text)}</div>
+              <div class="text-[11px] text-amber-100/90"><i class="fas fa-clock text-[#FFD700] mr-1"></i>${esc(hours)}</div>
             </div>
           </div>
-          <div>
-            <label class="block text-[11px] font-extrabold text-[#000080] mb-1">URL Gambar Latar Banner Promo (Opsional)</label>
-            <input type="url" id="pos-bn-img" value="${esc(imgUrl)}" placeholder="https://... (kosongkan untuk gradien Royal Maroon-Navy)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
-          </div>
-          <button type="submit" ${toolsState.bannerSaving ? 'disabled' : ''} class="w-full py-3 rounded-xl pos-grad text-[#FFD700] text-xs font-black border border-[#FFD700] shadow cursor-pointer">
-            <i class="fas ${toolsState.bannerSaving ? 'fa-spinner fa-spin' : 'fa-cloud-arrow-up'} mr-1.5"></i>Simpan &amp; Terapkan ke I10-Store
-          </button>
-        </form>
+
+          <form onsubmit="window.I10PosTools.saveHeroBanner(event)" class="space-y-3">
+            <div>
+              <label class="block text-[11px] font-extrabold text-[#000080] mb-1">Teks Promo Utama (ANNOUNCEMENT_BANNER) *</label>
+              <input type="text" id="pos-bn-text" required value="${esc(text)}" placeholder="Contoh: Promo Spesial Jumat Berkah! Diskon Makanan..." class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block text-[11px] font-extrabold text-[#000080] mb-1">Jam Operasional (JAM_OPERASIONAL)</label>
+                <input type="text" id="pos-bn-hours" value="${esc(hours)}" placeholder="08:00 - 21:00 WIB" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-extrabold text-[#000080] mb-1">Status Toko (STATUS_TOKO)</label>
+                <select id="pos-bn-status" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold">
+                  ${['BUKA', 'TUTUP', 'LIBUR'].map((sv) => `<option value="${sv}" ${status === sv ? 'selected' : ''}>${sv}</option>`).join('')}
+                </select>
+              </div>
+            </div>
+            <div>
+              <label class="block text-[11px] font-extrabold text-[#000080] mb-1">URL Gambar Latar Banner Promo (Opsional)</label>
+              <input type="url" id="pos-bn-img" value="${esc(imgUrl)}" placeholder="https://... (kosongkan untuk gradien Royal Maroon-Navy)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+            </div>
+            <button type="submit" ${toolsState.bannerSaving ? 'disabled' : ''} class="w-full py-3 rounded-xl pos-grad text-[#FFD700] text-xs font-black border border-[#FFD700] shadow cursor-pointer">
+              <i class="fas ${toolsState.bannerSaving ? 'fa-spinner fa-spin' : 'fa-cloud-arrow-up'} mr-1.5"></i>Simpan &amp; Terapkan ke I10-Store
+            </button>
+          </form>
+        </div>
       </div>`;
   }
 
@@ -1060,6 +1106,29 @@
     reader.readAsDataURL(file);
   }
 
+  async function toggleStoreFlowFlag(key, checked) {
+    const curState = global.I10Pos.getState();
+    const nextFlow = parseStoreFlowConfig(curState && curState.config);
+    nextFlow[key] = Boolean(checked);
+    try {
+      const res = await global.I10Pos.apiPost({
+        action: 'saveMasterConfig',
+        pin: global.I10Pos.getPin(),
+        configs: { STORE_FLOW_CONFIG: JSON.stringify(nextFlow) },
+        updated_by: 'ADMIN_POS'
+      });
+      if (curState && curState.config) {
+        curState.config.STORE_FLOW_CONFIG = JSON.stringify(nextFlow);
+      }
+      const label = key === 'show_dummy_preview' ? 'Data Dummy Preview' : 'Wajib OTP Email';
+      global.I10Pos.toast(`${label} ${checked ? 'DIAKTIFKAN' : 'DIMATIKAN'} (v${res.config_version || ''})!`, 'success');
+      global.I10Pos.render();
+    } catch (e) {
+      global.I10Pos.toast(e.message || 'Gagal memperbarui kontrol alur Store.', 'error');
+      global.I10Pos.render();
+    }
+  }
+
   async function saveHeroBanner(ev) {
     if (ev && ev.preventDefault) ev.preventDefault();
     const g = (id) => String(((document.getElementById(id) || {}).value) || '').trim();
@@ -1298,7 +1367,8 @@
     previewBep,
     editBep,
     deleteBep,
-    // Banner Store, Tema Penuh & QRIS
+    // Banner Store, Kontrol Alur, Tema Penuh & QRIS
+    toggleStoreFlowFlag,
     saveHeroBanner,
     setThemeColor,
     applyThemePreset,
