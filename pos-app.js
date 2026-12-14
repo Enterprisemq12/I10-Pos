@@ -78,7 +78,18 @@
     // Chat Inbox
     chatTree: {},
     activeChatCat: 'F&B',
-    activeChatWa: ''
+    activeChatWa: '',
+    // Pelanggan Eksternal (Mitra Lapak)
+    pendingMitraCount: 0,
+    mitraList: [],
+    mitraCounts: { PENDING: 0, AKTIF: 0, DITOLAK: 0, SUSPEND: 0 },
+    mitraFilter: 'PENDING',
+    mitraLoading: false,
+    // Notifikasi Realtime POS_ADMIN
+    notifItems: [],
+    notifUnread: 0,
+    notifDrawerOpen: false,
+    swRegistration: null
   };
 
   let db = null;
@@ -406,6 +417,7 @@
 
   function logoutPos(reasonMsg) {
     clearStaffPresence();
+    PosNotificationManager.detach();
     sessionStorage.removeItem(SS_PIN);
     sessionStorage.removeItem(SS_ROLE);
     sessionStorage.removeItem(SS_ID_STAF);
@@ -438,7 +450,9 @@
       state.queues = res.queues || state.queues;
       state.skuCatalog = res.sku_catalog || [];
       state.lowStockAlerts = res.low_stock_alerts || [];
+      if (res.pending_mitra_count !== undefined) state.pendingMitraCount = Number(res.pending_mitra_count) || 0;
       if (state.activeShift) localStorage.setItem(LS.LAST_SHIFT, JSON.stringify(state.activeShift));
+      PosNotificationManager.bind();
       if (!silent) toast('Data dashboard POS diperbarui.', 'success');
     } catch (e) {
       if (!silent) toast(e.message || 'Gagal memuat dashboard POS.', 'error');
@@ -477,18 +491,20 @@
     verifyOrder(orderId, 'REJECT', alasan.trim());
   }
 
-  async function verifyOrder(orderId, decision, catatan) {
+  async function verifyOrder(orderId, decision, catatan, nextStatus) {
     closeModal();
     toast(`Memproses ${decision} untuk ${orderId}...`, 'info');
     try {
-      await apiPost({
+      const payload = {
         action: 'verifyOrderPayment',
         pin: getPin(),
         order_id: orderId,
         decision: decision,
         catatan_kasir: catatan || '',
         kasir_nama: state.kasirNama || state.role
-      });
+      };
+      if (nextStatus) payload.next_status = nextStatus;
+      await apiPost(payload);
       toast(`Order ${orderId} berhasil di-${decision}!`, 'success');
       await refreshDashboard(true);
     } catch (e) {
@@ -724,6 +740,7 @@
   /* ==================== RENDERERS ==================== */
 
   function closeModal() {
+    state.notifDrawerOpen = false;
     const r = document.getElementById('pos-modal-root');
     if (r) { r.innerHTML = ''; r.classList.add('hidden'); }
   }
@@ -787,19 +804,27 @@
           </div>
         ` : `
           <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-            ${allActive.map((ord) => `
+            ${allActive.map((ord) => {
+              const isFoodOrd = getCategoryDisplayName(ord.kategori_order) === 'Makanan';
+              const isUnpaidOrd = ['Menunggu Verifikasi', 'Menunggu Bayar', 'MENUNGGU_PEMBAYARAN', 'Bukti Ditolak'].includes(ord.status_order);
+              return `
               <div class="bg-white rounded-3xl p-4 border border-slate-200 shadow-xs space-y-3">
                 <div class="flex items-start justify-between gap-2">
                   <div>
                     <div class="text-xs font-mono font-black text-[#000080]">${esc(ord.order_id)}</div>
-                    <div class="text-xs font-extrabold text-slate-800">${esc(ord.customer_nama)} &bull; <span class="text-slate-500">${esc(getCategoryDisplayName(ord.kategori_order))}</span></div>
+                    <div class="text-xs font-extrabold text-slate-800">${esc(ord.customer_nama)} &bull; <span class="text-slate-500">${esc(getCategoryDisplayName(ord.kategori_order))}</span>${ord.nama_lapak && ord.id_lapak !== 'LAPAK_PUSAT' ? ` &bull; <span class="text-[#800000]">${esc(ord.nama_lapak)}</span>` : ''}</div>
                     <div class="text-[11px] text-slate-500">${esc(ord.metode_pengiriman)} ${esc(ord.kurir_nama || '')} ${esc(ord.kurir_layanan || '')}</div>
                   </div>
                   <span class="px-2.5 py-1 rounded-full text-[10px] font-black ${ord.status_order === 'Menunggu Verifikasi' ? 'bg-amber-400 text-[#000080]' : (ord.status_order === 'Bukti Ditolak' ? 'bg-rose-600 text-white' : 'pos-grad text-[#FFD700]')}">${esc(ord.status_order)}</span>
                 </div>
 
-                <div class="text-xs bg-slate-50 rounded-xl p-2.5 space-y-1 border border-slate-100">
-                  ${(ord.items || []).map((it) => `<div class="flex justify-between"><span>${esc(it.nama_produk)} (${esc(it.nama_varian)}) x${it.qty}</span><span class="font-bold">${esc(rp(it.subtotal))}</span></div>`).join('')}
+                <div class="text-xs bg-slate-50 rounded-xl p-2.5 space-y-1.5 border border-slate-100">
+                  ${(ord.items || []).map((it) => `
+                    <div>
+                      <div class="flex justify-between"><span>${esc(it.nama_produk)} (${esc(it.nama_varian)}) x${it.qty}</span><span class="font-bold">${esc(rp(it.subtotal))}</span></div>
+                      ${it.catatan_item ? `<div class="text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 mt-0.5 inline-block"><i class="fas fa-pen-to-square mr-1"></i>${esc(it.catatan_item)}</div>` : ''}
+                    </div>
+                  `).join('')}
                   <div class="flex justify-between font-black text-[#800000] pt-1 border-t border-slate-200">
                     <span>Total Bayar ${ord.is_ongkir_passthrough === 'YA' ? '(+Titipan Ongkir)' : ''}</span>
                     <span>${esc(rp(ord.total_bayar))}</span>
@@ -808,18 +833,26 @@
 
                 <div class="flex flex-wrap gap-1.5">
                   ${ord.bukti_bayar_url ? `<button type="button" onclick="window.I10Pos.openProofModal('${esc(ord.order_id)}','${esc(ord.bukti_bayar_url)}',${Number(ord.total_bayar) || 0},'${esc(ord.customer_nama)}')" class="px-3 py-1.5 rounded-xl bg-amber-100 text-amber-900 text-[11px] font-extrabold cursor-pointer"><i class="fas fa-image mr-1"></i>Lihat Bukti</button>` : ''}
-                  ${['Menunggu Verifikasi', 'Menunggu Bayar', 'Bukti Ditolak'].includes(ord.status_order) ? `
+                  ${isUnpaidOrd ? (isFoodOrd ? `
+                    <button type="button" disabled title="Terkunci sebelum lunas" class="px-2.5 py-1.5 rounded-xl bg-slate-200 text-slate-400 text-[11px] font-extrabold cursor-not-allowed"><i class="fas fa-lock mr-1"></i>Terima &amp; Masak</button>
+                    <button type="button" onclick="window.I10Pos.verifyOrder('${esc(ord.order_id)}','APPROVE','','SEDANG_DIMASAK')" class="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-[11px] font-extrabold cursor-pointer"><i class="fas fa-fire-burner mr-1"></i>Verifikasi Lunas &amp; Masak</button>
+                    <button type="button" onclick="window.I10Pos.promptRejectOrder('${esc(ord.order_id)}')" class="px-3 py-1.5 rounded-xl bg-rose-600 text-white text-[11px] font-extrabold cursor-pointer"><i class="fas fa-xmark mr-1"></i>Tolak</button>
+                  ` : `
                     <button type="button" onclick="window.I10Pos.verifyOrder('${esc(ord.order_id)}','APPROVE')" class="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-[11px] font-extrabold cursor-pointer"><i class="fas fa-check mr-1"></i>Setujui</button>
                     <button type="button" onclick="window.I10Pos.promptRejectOrder('${esc(ord.order_id)}')" class="px-3 py-1.5 rounded-xl bg-rose-600 text-white text-[11px] font-extrabold cursor-pointer"><i class="fas fa-xmark mr-1"></i>Tolak</button>
+                  `) : (isFoodOrd ? `
+                    <button type="button" onclick="window.I10Pos.updateOrderStatus('${esc(ord.order_id)}','SIAP_DIAMBIL')" class="px-2.5 py-1.5 rounded-xl bg-blue-100 text-[#000080] text-[11px] font-extrabold cursor-pointer">Siap Diambil</button>
+                    <button type="button" onclick="window.I10Pos.updateOrderStatus('${esc(ord.order_id)}','DIANTAR_KURIR')" class="px-2.5 py-1.5 rounded-xl bg-amber-100 text-amber-900 text-[11px] font-extrabold cursor-pointer">Kirim Kurir</button>
+                    <button type="button" onclick="window.I10Pos.updateOrderStatus('${esc(ord.order_id)}','SELESAI')" class="px-2.5 py-1.5 rounded-xl bg-emerald-600 text-white text-[11px] font-extrabold cursor-pointer">Selesai</button>
                   ` : `
                     <button type="button" onclick="window.I10Pos.updateOrderStatus('${esc(ord.order_id)}','Diproses')" class="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-[11px] font-extrabold cursor-pointer">Diproses</button>
                     <button type="button" onclick="window.I10Pos.updateOrderStatus('${esc(ord.order_id)}','Dikirim/Siap')" class="px-2.5 py-1.5 rounded-xl bg-blue-100 text-[#000080] text-[11px] font-extrabold cursor-pointer">Dikirim/Siap</button>
                     <button type="button" onclick="window.I10Pos.updateOrderStatus('${esc(ord.order_id)}','Selesai')" class="px-2.5 py-1.5 rounded-xl bg-emerald-600 text-white text-[11px] font-extrabold cursor-pointer">Selesai</button>
-                  `}
+                  `)}
                   <a href="${buildWaNotifyLink(ord)}" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 rounded-xl bg-green-600 text-white text-[11px] font-extrabold ml-auto"><i class="fab fa-whatsapp mr-1"></i>Notif WA</a>
                 </div>
-              </div>
-            `).join('')}
+              </div>`;
+            }).join('')}
           </div>
         `}
       </div>`;
@@ -1020,13 +1053,18 @@
       { id: 'shift', label: 'Shift Kasir', icon: 'fa-clock', badge: 0 },
       { id: 'chat', label: 'Inbox Chat', icon: 'fa-comments', badge: 0 }
     ];
+    if (hasPerm('POS_CATALOG_COURIER') || state.role === 'ADMIN') {
+      navTabs.push({ id: 'mitra', label: 'Pelanggan Eksternal', icon: 'fa-store', badge: state.pendingMitraCount || 0 });
+    }
     if (hasAnyAdminPerm()) navTabs.push({ id: 'admin', label: 'Admin & Store', icon: 'fa-crown', badge: 0 });
     if (state.tab === 'admin' && !hasAnyAdminPerm()) state.tab = 'queue';
+    if (state.tab === 'mitra' && !(hasPerm('POS_CATALOG_COURIER') || state.role === 'ADMIN')) state.tab = 'queue';
 
     let content = '';
     if (state.tab === 'pos') content = renderPosTab();
     else if (state.tab === 'shift') content = renderShiftTab();
     else if (state.tab === 'chat') content = renderChatTab();
+    else if (state.tab === 'mitra') content = renderExternalMerchantsTab();
     else if (state.tab === 'admin') content = global.I10PosTools.renderAdminPanel(state);
     else content = renderQueueTab();
 
@@ -1058,6 +1096,10 @@
             </div>
           </div>
           <div class="flex items-center gap-2">
+            <button type="button" onclick="window.I10Pos.openNotifDrawer()" class="relative px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-extrabold cursor-pointer" title="Notifikasi POS">
+              <i class="fas fa-bell text-[#FFD700]"></i>
+              ${state.notifUnread > 0 ? `<span class="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[9px] font-black flex items-center justify-center shadow">${state.notifUnread > 99 ? '99+' : state.notifUnread}</span>` : ''}
+            </button>
             <button type="button" onclick="window.I10Pos.refreshDashboard(false)" class="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-extrabold cursor-pointer"><i class="fas ${state.dashLoading ? 'fa-spinner fa-spin' : 'fa-rotate'} text-[#FFD700] mr-1"></i>Refresh</button>
             <button type="button" onclick="window.I10Pos.logoutPos()" class="px-3 py-1.5 rounded-xl bg-rose-600/80 hover:bg-rose-600 text-xs font-extrabold cursor-pointer"><i class="fas fa-lock mr-1"></i>Kunci</button>
           </div>
@@ -1115,8 +1157,291 @@
     });
 
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+      navigator.serviceWorker.register('./sw.js', { scope: './' })
+        .then((reg) => { state.swRegistration = reg; })
+        .catch(() => {});
     }
+  }
+
+  /* ==================== PELANGGAN EKSTERNAL (MITRA LAPAK) ==================== */
+
+  async function loadExternalMerchants(silent) {
+    if (!(hasPerm('POS_CATALOG_COURIER') || state.role === 'ADMIN')) return;
+    state.mitraLoading = true;
+    if (!silent) render();
+    try {
+      const res = await apiPost({ action: 'getExternalMerchantsPos', pin: getPin() });
+      state.mitraList = res.merchants || [];
+      state.mitraCounts = res.counts || { PENDING: 0, AKTIF: 0, DITOLAK: 0, SUSPEND: 0 };
+      state.pendingMitraCount = state.mitraCounts.PENDING || 0;
+    } catch (e) {
+      if (!silent) toast(e.message || 'Gagal memuat daftar kedai eksternal.', 'error');
+    }
+    state.mitraLoading = false;
+    render();
+  }
+
+  function renderExternalMerchantsTab() {
+    const filters = [
+      { id: 'PENDING', label: 'Menunggu Verifikasi' },
+      { id: 'AKTIF', label: 'Kedai Aktif' },
+      { id: 'DITOLAK', label: 'Ditolak' },
+      { id: 'SUSPEND', label: 'Dibekukan' }
+    ];
+    const list = (state.mitraList || []).filter((m) => String(m.status_approval || 'PENDING').toUpperCase() === state.mitraFilter);
+
+    return `
+      <div class="space-y-4">
+        <div class="bg-white rounded-3xl p-4 border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-sm font-black text-[#000080]"><i class="fas fa-store text-[#800000] mr-1.5"></i>Pelanggan Eksternal (Kedai Makanan Mitra)</h2>
+            <p class="text-[11px] text-slate-500">Verifikasi pengajuan dapur mitra, atur komisi platform (%), dan cairkan saldo pendapatan mitra.</p>
+          </div>
+          <button type="button" onclick="window.I10Pos.loadExternalMerchants(false)" class="px-3.5 py-2 rounded-xl pos-grad text-[#FFD700] text-xs font-black cursor-pointer">
+            <i class="fas ${state.mitraLoading ? 'fa-spinner fa-spin' : 'fa-rotate'} mr-1"></i>Muat Ulang
+          </button>
+        </div>
+
+        <div class="flex flex-wrap gap-1.5">
+          ${filters.map((f) => {
+            const cnt = (state.mitraCounts && state.mitraCounts[f.id]) || 0;
+            const act = state.mitraFilter === f.id;
+            return `<button type="button" onclick="window.I10Pos.setMitraFilter('${f.id}')" class="px-3.5 py-2 rounded-xl text-xs font-extrabold cursor-pointer ${act ? 'pos-grad text-[#FFD700] shadow' : 'bg-white border border-slate-200 text-slate-700'}">${f.label} (${cnt})</button>`;
+          }).join('')}
+        </div>
+
+        ${state.mitraLoading ? '<div class="bg-white rounded-3xl p-10 text-center text-xs font-bold text-slate-400"><i class="fas fa-spinner fa-spin text-xl text-[#800000] mb-2"></i><div>Memuat data kedai mitra...</div></div>' : (list.length === 0 ? '<div class="bg-white rounded-3xl p-10 text-center text-xs font-bold text-slate-400">Belum ada kedai pada status ini.</div>' : `
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            ${list.map((m) => {
+              const st = String(m.status_approval || 'PENDING').toUpperCase();
+              const mapsUrl = m.koordinat_gps ? ('https://www.google.com/maps?q=' + encodeURIComponent(m.koordinat_gps)) : '';
+              return `
+                <div class="bg-white rounded-3xl p-4 border border-slate-200 shadow-xs space-y-3">
+                  <div class="flex items-start justify-between gap-2">
+                    <div class="min-w-0">
+                      <div class="text-xs font-mono font-black text-[#000080]">${esc(m.id_lapak)}</div>
+                      <div class="text-sm font-black text-slate-900 truncate">${esc(m.nama_lapak)}</div>
+                      <div class="text-[11px] text-slate-500">Pemilik: <strong>${esc(m.owner_nama || m.id_pelanggan_owner)}</strong> ${m.owner_wa ? `(${esc(m.owner_wa)})` : ''}</div>
+                    </div>
+                    <span class="px-2.5 py-1 rounded-full text-[10px] font-black ${st === 'AKTIF' ? 'bg-emerald-100 text-emerald-800' : (st === 'PENDING' ? 'bg-amber-200 text-amber-950' : 'bg-rose-100 text-rose-800')}">${esc(st)}</span>
+                  </div>
+
+                  <div class="text-xs bg-slate-50 rounded-2xl p-3 space-y-1 border border-slate-100">
+                    <div><i class="fas fa-location-dot text-[#800000] mr-1"></i>${esc(m.alamat_dapur)}, <strong>${esc(m.kota_lapak)}</strong></div>
+                    <div><i class="fas fa-clock text-[#000080] mr-1"></i>${esc(m.jam_operasional || '-')} &bull; Rekening: <strong>${esc(m.info_rekening_pencairan || '-')}</strong></div>
+                    ${m.deskripsi_lapak ? `<div class="text-slate-600 italic">"${esc(m.deskripsi_lapak)}"</div>` : ''}
+                    ${m.alasan_tolak ? `<div class="text-rose-700 font-bold">Catatan Penolakan/Beku: ${esc(m.alasan_tolak)}</div>` : ''}
+                  </div>
+
+                  ${st === 'AKTIF' ? `
+                    <div class="grid grid-cols-2 gap-2 text-xs">
+                      <div class="p-2.5 rounded-xl bg-amber-50 border border-amber-200">
+                        <div class="text-[10px] font-bold text-amber-800">Saldo Belum Cair (${m.unpaid_orders || 0} order)</div>
+                        <div class="text-sm font-black text-[#800000]">${esc(rp(m.saldo_belum_cair || 0))}</div>
+                      </div>
+                      <div class="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200">
+                        <div class="text-[10px] font-bold text-emerald-800">Sudah Cair / Fee (${m.persen_fee_platform || 10}%)</div>
+                        <div class="text-sm font-black text-emerald-700">${esc(rp(m.saldo_sudah_cair || 0))}</div>
+                      </div>
+                    </div>
+                  ` : ''}
+
+                  <div class="flex flex-wrap items-center gap-2 pt-1">
+                    ${mapsUrl ? `<a href="${esc(mapsUrl)}" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 rounded-xl bg-blue-50 text-[#000080] border border-blue-200 text-[11px] font-black">📍 Cek Titik di Maps</a>` : ''}
+                    <div class="flex items-center gap-1 bg-slate-100 px-2.5 py-1 rounded-xl">
+                      <label class="text-[10px] font-extrabold text-slate-600">Komisi %:</label>
+                      <input type="number" id="mitra-fee-${esc(m.id_lapak)}" min="0" max="50" step="0.5" value="${Number(m.persen_fee_platform) || 10}" class="w-14 px-1.5 py-0.5 rounded bg-white border text-xs font-black text-center" />
+                    </div>
+                  </div>
+
+                  <div class="flex flex-wrap gap-1.5 pt-1 border-t border-slate-100">
+                    ${st !== 'AKTIF' ? `<button type="button" onclick="window.I10Pos.verifyMitra('${esc(m.id_lapak)}','AKTIF')" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black cursor-pointer"><i class="fas fa-check mr-1"></i>Setujui &amp; Aktifkan</button>` : ''}
+                    ${st === 'PENDING' ? `<button type="button" onclick="window.I10Pos.verifyMitra('${esc(m.id_lapak)}','DITOLAK')" class="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-black cursor-pointer"><i class="fas fa-xmark mr-1"></i>Tolak Pengajuan</button>` : ''}
+                    ${st === 'AKTIF' ? `<button type="button" onclick="window.I10Pos.verifyMitra('${esc(m.id_lapak)}','SUSPEND')" class="px-3 py-1.5 rounded-xl bg-slate-600 hover:bg-slate-700 text-white text-[11px] font-black cursor-pointer"><i class="fas fa-ban mr-1"></i>Bekukan</button>` : ''}
+                    ${(m.saldo_belum_cair || 0) > 0 ? `<button type="button" onclick="window.I10Pos.payOutMitra('${esc(m.id_lapak)}', ${Number(m.saldo_belum_cair) || 0})" class="px-3 py-1.5 rounded-xl bg-[#FFD700] text-[#000080] text-[11px] font-black cursor-pointer ml-auto"><i class="fas fa-money-bill-transfer mr-1"></i>Cairkan Saldo</button>` : ''}
+                  </div>
+                </div>`;
+            }).join('')}
+          </div>
+        `)}
+      </div>`;
+  }
+
+  async function verifyMitra(idLapak, decision) {
+    let alasan = '';
+    if (decision === 'DITOLAK' || decision === 'SUSPEND') {
+      const inp = global.prompt(decision === 'DITOLAK' ? 'Masukkan alasan penolakan (wajib):' : 'Alasan pembekuan kedai (opsional):', '');
+      if (inp === null) return;
+      alasan = inp.trim();
+      if (decision === 'DITOLAK' && !alasan) {
+        toast('Alasan penolakan wajib diisi!', 'warning');
+        return;
+      }
+    }
+    const feeEl = document.getElementById('mitra-fee-' + idLapak);
+    const feeVal = feeEl ? Number(feeEl.value) : 10;
+    try {
+      await apiPost({
+        action: 'verifyMitraLapakPos',
+        pin: getPin(),
+        id_lapak: idLapak,
+        status_approval: decision,
+        persen_fee_platform: feeVal,
+        alasan_tolak: alasan
+      });
+      toast(`Status kedai ${idLapak} diperbarui -> ${decision}.`, 'success');
+      await loadExternalMerchants(true);
+    } catch (e) {
+      toast(e.message || 'Gagal memproses verifikasi kedai.', 'error');
+    }
+  }
+
+  async function payOutMitra(idLapak, amount) {
+    if (typeof global.confirm === 'function' && !global.confirm(`Konfirmasi pencairan saldo ${rp(amount)} untuk kedai ${idLapak}?`)) return;
+    try {
+      const res = await apiPost({ action: 'markMitraPayoutPaid', pin: getPin(), id_lapak: idLapak });
+      toast(`Saldo ${rp(res.paid_total || amount)} berhasil ditandai SUDAH CAIR.`, 'success');
+      await loadExternalMerchants(true);
+    } catch (e) {
+      toast(e.message || 'Gagal mencairkan saldo mitra.', 'error');
+    }
+  }
+
+  /* ==================== POS REALTIME NOTIFICATION BELL ==================== */
+
+  const PosNotificationManager = (() => {
+    let ref = null;
+    let cb = null;
+    let bootTs = Date.now();
+    const seen = {};
+
+    function playChime() {
+      try {
+        const AudioCtx = global.AudioContext || global.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const now = ctx.currentTime;
+        [880, 1175].forEach((freq, idx) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+          gain.gain.setValueAtTime(0.09, now + idx * 0.14);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.18);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + idx * 0.14);
+          osc.stop(now + idx * 0.14 + 0.19);
+        });
+      } catch (e) {}
+    }
+
+    function showOsNotif(item) {
+      if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+      try {
+        if (state.swRegistration && typeof state.swRegistration.showNotification === 'function') {
+          state.swRegistration.showNotification(item.title || 'I10 POS MQ12', { body: item.body || '', tag: item.id || 'pos-notif', data: { url: './' } });
+        } else {
+          new Notification(item.title || 'I10 POS MQ12', { body: item.body || '' });
+        }
+      } catch (e) {}
+    }
+
+    function detach() {
+      if (ref && cb) { try { ref.off('value', cb); } catch (e) {} }
+      ref = null; cb = null;
+      state.notifItems = []; state.notifUnread = 0;
+    }
+
+    function bind() {
+      if (!db || !state.authenticated || ref) return;
+      bootTs = Date.now();
+      ref = db.ref('usaha_mq12/public/notifications/POS_ADMIN').limitToLast(30);
+      cb = (snap) => {
+        const val = snap.val() || {};
+        const arr = Object.values(val).filter((x) => x && x.id)
+          .sort((a, b) => (Number(b.created_at_ms) || 0) - (Number(a.created_at_ms) || 0));
+        arr.forEach((item) => {
+          if (seen[item.id]) return;
+          seen[item.id] = true;
+          if (!item.is_read && Number(item.created_at_ms || 0) > bootTs) {
+            playChime();
+            showOsNotif(item);
+          }
+        });
+        state.notifItems = arr;
+        state.notifUnread = arr.filter((i) => !i.is_read).length;
+        try {
+          if (state.notifUnread > 0 && typeof navigator.setAppBadge === 'function') navigator.setAppBadge(state.notifUnread).catch(() => {});
+          else if (state.notifUnread === 0 && typeof navigator.clearAppBadge === 'function') navigator.clearAppBadge().catch(() => {});
+        } catch (e) {}
+        if (state.notifDrawerOpen) renderNotifDrawer();
+        else if (state.authenticated) render();
+      };
+      ref.on('value', cb);
+    }
+
+    return { bind, detach, playChime };
+  })();
+
+  function openNotifDrawer() {
+    state.notifDrawerOpen = true;
+    renderNotifDrawer();
+    const r = document.getElementById('pos-modal-root');
+    if (r) r.classList.remove('hidden');
+  }
+
+  function renderNotifDrawer() {
+    const r = document.getElementById('pos-modal-root');
+    if (!r) return;
+    const permText = typeof Notification === 'undefined' ? 'Safari iOS' : (Notification.permission === 'granted' ? 'Aktif' : 'Belum diizinkan');
+    r.innerHTML = `
+      <div class="w-full max-w-md bg-white rounded-3xl overflow-hidden shadow-2xl max-h-[85vh] flex flex-col">
+        <div class="pos-grad text-white p-4 flex items-center justify-between border-b-2 border-[#FFD700]">
+          <div>
+            <div class="text-[10px] font-black text-[#FFD700] uppercase">POS_ADMIN Realtime</div>
+            <div class="text-sm font-black"><i class="fas fa-bell mr-1.5"></i>Notifikasi Kasir (${state.notifUnread} baru)</div>
+          </div>
+          <button type="button" onclick="window.I10Pos.closeModal()" class="w-8 h-8 rounded-xl bg-white/15 flex items-center justify-center cursor-pointer"><i class="fas fa-times"></i></button>
+        </div>
+        <div class="p-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+          <button type="button" onclick="window.I10Pos.enableAndTestPosNotif()" class="px-3 py-1.5 rounded-xl bg-[#000080] text-[#FFD700] text-[11px] font-black cursor-pointer">
+            <i class="fas fa-volume-high mr-1"></i>Aktifkan Notifikasi HP &amp; Tes Suara (${esc(permText)})
+          </button>
+          ${state.notifUnread > 0 ? `<button type="button" onclick="window.I10Pos.markPosNotifsRead()" class="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-[11px] font-black cursor-pointer">Tandai Dibaca</button>` : ''}
+        </div>
+        <div class="p-3 overflow-y-auto space-y-2 flex-1">
+          ${state.notifItems.length === 0 ? '<div class="p-6 text-center text-xs text-slate-400 font-bold">Belum ada notifikasi POS.</div>' : state.notifItems.map((n) => `
+            <div class="p-3 rounded-2xl border ${n.is_read ? 'bg-white border-slate-100 opacity-75' : 'bg-amber-50 border-amber-300'} space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-black text-[#000080]">${esc(n.title)}</span>
+                <span class="text-[9px] text-slate-500 font-bold shrink-0">${esc(n.created_at_wib || '')}</span>
+              </div>
+              <div class="text-[11px] text-slate-600">${esc(n.body)}</div>
+            </div>
+          `).join('')}
+        </div>
+      </div>`;
+  }
+
+  async function enableAndTestPosNotif() {
+    PosNotificationManager.playChime();
+    if (typeof Notification === 'undefined') {
+      toast('Tes suara selesai. Gunakan Add to Home Screen di Safari iOS untuk notifikasi sistem.', 'info');
+      return;
+    }
+    try {
+      const p = await Notification.requestPermission();
+      toast(p === 'granted' ? 'Notifikasi HP aktif & tes suara berhasil!' : 'Izin notifikasi ditolak.', p === 'granted' ? 'success' : 'warning');
+    } catch (e) {}
+    if (state.notifDrawerOpen) renderNotifDrawer();
+  }
+
+  async function markPosNotifsRead() {
+    try {
+      await apiPost({ action: 'markNotificationsRead', target_key: 'POS_ADMIN', mark_all: true });
+      toast('Notifikasi POS ditandai sudah dibaca.', 'success');
+    } catch (e) { toast(e.message || 'Gagal menandai notifikasi.', 'error'); }
   }
 
   global.I10Pos = {
@@ -1128,10 +1453,18 @@
     setTab: (t) => {
       state.tab = t;
       render();
+      if (t === 'mitra') loadExternalMerchants(false);
       if (t === 'admin' && global.I10PosTools && typeof global.I10PosTools.onOpenAdminTab === 'function') {
         global.I10PosTools.onOpenAdminTab();
       }
     },
+    loadExternalMerchants,
+    setMitraFilter: (f) => { state.mitraFilter = f; render(); },
+    verifyMitra,
+    payOutMitra,
+    openNotifDrawer,
+    enableAndTestPosNotif,
+    markPosNotifsRead,
     refreshDashboard,
     openProofModal,
     closeModal,
