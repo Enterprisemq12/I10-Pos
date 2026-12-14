@@ -29,6 +29,16 @@
   const SS_ROLE = 'i10_pos_session_role';
   const SS_ID_STAF = 'i10_pos_session_id_staf';
   const SS_NAMA_STAF = 'i10_pos_session_nama_staf';
+  const SS_PERMS = 'i10_pos_session_perms';
+  const SS_RBAC_VER = 'i10_pos_session_rbac_ver';
+
+  const PERM_LABELS = {
+    POS_ACCESS: 'Akses POS',
+    POS_CATALOG_COURIER: 'Katalog & Kurir',
+    POS_STORE_THEME_FLOW: 'Tema & Alur Store',
+    POS_FINANCE_BAROKAHAN: 'Keuangan & Barokahan',
+    POS_DELETE_SENSITIVE: 'Hapus Sensitif'
+  };
 
   const CHAT_CATS = ['Jasa', 'F&B', 'Fashion', 'Produk Digital'];
 
@@ -37,6 +47,9 @@
     role: '', // KASIR | ADMIN
     idStaf: '',
     namaStaf: '',
+    permissions: [],
+    rbacVersion: 0,
+    rbacChecking: false,
     pinInput: '',
     pinLoading: false,
     pinError: '',
@@ -207,6 +220,10 @@
 
     db.ref('usaha_mq12/public/config').on('value', (snap) => {
       state.config = snap.val() || {};
+      const incomingRbacVer = Math.floor(Number(state.config.RBAC_VERSION) || 0);
+      if (state.authenticated && incomingRbacVer > 0 && state.rbacVersion > 0 && incomingRbacVer !== state.rbacVersion) {
+        revalidateRbacSession(incomingRbacVer);
+      }
       if (state.authenticated && state.tab === 'admin') render();
     });
 
@@ -273,37 +290,101 @@
     } catch (e) {}
   }
 
+  function hasPerm(permKey) {
+    if (!state.authenticated) return false;
+    return Array.isArray(state.permissions) && state.permissions.indexOf(permKey) !== -1;
+  }
+
+  function hasAnyAdminPerm() {
+    return hasPerm('POS_CATALOG_COURIER') || hasPerm('POS_STORE_THEME_FLOW') || hasPerm('POS_FINANCE_BAROKAHAN') || hasPerm('POS_DELETE_SENSITIVE');
+  }
+
+  async function revalidateRbacSession(targetVer) {
+    if (state.rbacChecking || !state.authenticated) return;
+    const pin = getPin();
+    if (!pin) return;
+    state.rbacChecking = true;
+    try {
+      const resp = await fetch(USAHA_API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: 'verifyPin', pin: pin }),
+        redirect: 'follow'
+      });
+      const res = JSON.parse(await resp.text());
+      const perms = Array.isArray(res.permissions)
+        ? res.permissions
+        : (res.role === 'ADMIN' ? Object.keys(PERM_LABELS) : (res.valid ? ['POS_ACCESS'] : []));
+      if (!res || !res.valid || res.revoked || perms.indexOf('POS_ACCESS') === -1) {
+        state.rbacChecking = false;
+        logoutPos('Akses POS (POS_ACCESS) Anda telah dicabut oleh RBAC Pusat MQ12.');
+        return;
+      }
+      state.role = res.role || state.role;
+      state.permissions = perms;
+      state.rbacVersion = Math.floor(Number(res.rbac_version || targetVer || state.rbacVersion || 1));
+      sessionStorage.setItem(SS_ROLE, state.role);
+      sessionStorage.setItem(SS_PERMS, JSON.stringify(state.permissions));
+      sessionStorage.setItem(SS_RBAC_VER, String(state.rbacVersion));
+      if (state.tab === 'admin' && !hasAnyAdminPerm()) state.tab = 'queue';
+      if (targetVer) toast(`Izin RBAC diperbarui otomatis dari MQ12 (v${state.rbacVersion}).`, 'info');
+      render();
+    } catch (e) {}
+    state.rbacChecking = false;
+  }
+
   async function submitPinLogin() {
     if (!state.pinInput || state.pinLoading) return;
     state.pinLoading = true;
     state.pinError = '';
     render();
     try {
-      const res = await apiPost({ action: 'verifyPin', pin: state.pinInput });
-      if (!res.valid) {
+      const resp = await fetch(USAHA_API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: 'verifyPin', pin: state.pinInput }),
+        redirect: 'follow'
+      });
+      const res = JSON.parse(await resp.text());
+      if (!res || !res.valid) {
         state.pinLoading = false;
-        state.pinError = 'PIN tidak valid. Periksa kembali PIN Kasir / Admin.';
+        state.pinError = (res && res.error) || 'PIN tidak valid. Periksa kembali PIN Kasir / Admin.';
+        state.pinInput = '';
+        render();
+        return;
+      }
+      const perms = Array.isArray(res.permissions)
+        ? res.permissions
+        : (res.role === 'ADMIN' ? Object.keys(PERM_LABELS) : ['POS_ACCESS']);
+      if (perms.indexOf('POS_ACCESS') === -1) {
+        state.pinLoading = false;
+        state.pinError = 'Akses POS (POS_ACCESS) untuk akun ini sedang dinonaktifkan di RBAC Pusat MQ12.';
         state.pinInput = '';
         render();
         return;
       }
       const idStaf = String(res.id_staf || ('MASTER_' + res.role));
       const namaStaf = String(res.nama_staf || (res.role === 'ADMIN' ? 'Admin Usaha' : 'Kasir MQ12'));
+      const rbacVer = Math.floor(Number(res.rbac_version) || 1);
       sessionStorage.setItem(SS_PIN, state.pinInput);
       sessionStorage.setItem(SS_ROLE, res.role);
       sessionStorage.setItem(SS_ID_STAF, idStaf);
       sessionStorage.setItem(SS_NAMA_STAF, namaStaf);
+      sessionStorage.setItem(SS_PERMS, JSON.stringify(perms));
+      sessionStorage.setItem(SS_RBAC_VER, String(rbacVer));
       state.authenticated = true;
       state.role = res.role;
       state.idStaf = idStaf;
       state.namaStaf = namaStaf;
+      state.permissions = perms;
+      state.rbacVersion = rbacVer;
       state.activeShift = res.active_shift || null;
       state.pinInput = '';
       state.pinLoading = false;
       state.kasirNama = namaStaf;
       localStorage.setItem(LS.KASIR_NAME, namaStaf);
       registerStaffPresence();
-      toast(`Login berhasil: ${namaStaf} (${res.role})`, 'success');
+      toast(`Login berhasil: ${namaStaf} (${res.role} • RBAC v${rbacVer})`, 'success');
       await refreshDashboard(true);
     } catch (e) {
       state.pinLoading = false;
@@ -312,19 +393,24 @@
     }
   }
 
-  function logoutPos() {
+  function logoutPos(reasonMsg) {
     clearStaffPresence();
     sessionStorage.removeItem(SS_PIN);
     sessionStorage.removeItem(SS_ROLE);
     sessionStorage.removeItem(SS_ID_STAF);
     sessionStorage.removeItem(SS_NAMA_STAF);
+    sessionStorage.removeItem(SS_PERMS);
+    sessionStorage.removeItem(SS_RBAC_VER);
     state.authenticated = false;
     state.role = '';
     state.idStaf = '';
     state.namaStaf = '';
+    state.permissions = [];
+    state.rbacVersion = 0;
     state.pinInput = '';
+    state.pinError = typeof reasonMsg === 'string' ? reasonMsg : '';
     render();
-    toast('Sesi POS dikunci.', 'info');
+    toast(typeof reasonMsg === 'string' && reasonMsg ? reasonMsg : 'Sesi POS dikunci.', typeof reasonMsg === 'string' && reasonMsg ? 'error' : 'info');
   }
 
   /* ==================== DASHBOARD & ORDER QUEUE ==================== */
@@ -923,7 +1009,8 @@
       { id: 'shift', label: 'Shift Kasir', icon: 'fa-clock', badge: 0 },
       { id: 'chat', label: 'Inbox Chat', icon: 'fa-comments', badge: 0 }
     ];
-    if (state.role === 'ADMIN') navTabs.push({ id: 'admin', label: 'Admin & HPP', icon: 'fa-crown', badge: 0 });
+    if (hasAnyAdminPerm()) navTabs.push({ id: 'admin', label: 'Admin & Store', icon: 'fa-crown', badge: 0 });
+    if (state.tab === 'admin' && !hasAnyAdminPerm()) state.tab = 'queue';
 
     let content = '';
     if (state.tab === 'pos') content = renderPosTab();
@@ -931,6 +1018,20 @@
     else if (state.tab === 'chat') content = renderChatTab();
     else if (state.tab === 'admin') content = global.I10PosTools.renderAdminPanel(state);
     else content = renderQueueTab();
+
+    const rbacStatusCard = `
+      <div class="mb-4 rounded-2xl p-3 bg-white border border-[#000080]/20 shadow-2xs flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="w-7 h-7 rounded-xl pos-grad text-[#FFD700] flex items-center justify-center text-xs shrink-0"><i class="fas fa-shield-halved"></i></span>
+          <div class="min-w-0">
+            <div class="text-[11px] font-black text-[#000080]">Hak Akses POS Dikontrol Terpusat di RBAC MQ12 <span class="text-[#800000]">(v${state.rbacVersion || 1})</span></div>
+            <div class="flex flex-wrap gap-1 mt-0.5">
+              ${(state.permissions || []).map((pk) => `<span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[9px] font-extrabold text-emerald-800">${esc(PERM_LABELS[pk] || pk)}</span>`).join('')}
+            </div>
+          </div>
+        </div>
+        <button type="button" onclick="window.I10Pos.revalidateRbacSession()" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-[10px] font-extrabold text-[#000080] cursor-pointer shrink-0"><i class="fas fa-sync mr-1"></i>Cek Izin</button>
+      </div>`;
 
     root.innerHTML = `
       <header class="sticky top-0 z-40 pos-grad text-white shadow-lg border-b-2 border-[#FFD700]">
@@ -959,7 +1060,7 @@
           `).join('')}
         </div>
       </header>
-      <main class="max-w-6xl mx-auto px-4 py-4 pb-16">${content}</main>
+      <main class="max-w-6xl mx-auto px-4 py-4 pb-16">${rbacStatusCard}${content}</main>
     `;
   }
 
@@ -976,12 +1077,20 @@
     initFirebase();
 
     if (savedPin && savedRole) {
+      let savedPerms = [];
+      try { savedPerms = JSON.parse(sessionStorage.getItem(SS_PERMS) || '[]'); } catch (e) {}
+      if (!Array.isArray(savedPerms) || savedPerms.length === 0) {
+        savedPerms = savedRole === 'ADMIN' ? Object.keys(PERM_LABELS) : ['POS_ACCESS'];
+      }
       state.authenticated = true;
       state.role = savedRole;
       state.idStaf = savedIdStaf || ('MASTER_' + savedRole);
       state.namaStaf = savedNamaStaf || state.kasirNama || savedRole;
+      state.permissions = savedPerms;
+      state.rbacVersion = Math.floor(Number(sessionStorage.getItem(SS_RBAC_VER)) || 1);
       registerStaffPresence();
       refreshDashboard(true);
+      revalidateRbacSession();
     } else {
       render();
     }
@@ -1003,6 +1112,8 @@
     pressPinDigit,
     submitPinLogin,
     logoutPos,
+    hasPerm,
+    revalidateRbacSession,
     setTab: (t) => {
       state.tab = t;
       render();

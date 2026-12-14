@@ -69,6 +69,8 @@
     qrisDecodeStatus: '',
     qrisSaving: false,
     bannerSaving: false,
+    themeDraft: null,
+    themeSaving: false,
     // Staff, Barokahan, Pemilik, Audit Log
     staffList: [],
     auditLogs: [],
@@ -154,32 +156,119 @@
 
   /* ==================== RENDERERS ==================== */
 
+  const DEFAULT_STORE_THEME = {
+    primary: '#800000',
+    primary_text: '#FFD700',
+    secondary: '#000080',
+    secondary_text: '#FFFFFF',
+    accent: '#FFD700',
+    bg: '#F5F5F5',
+    surface: '#FFFFFF',
+    text_main: '#0F172A',
+    text_muted: '#64748B',
+    price_text: '#D97706'
+  };
+
+  const STORE_THEME_FIELDS = [
+    { k: 'primary', lb: 'Primary (Header & CTA)' },
+    { k: 'primary_text', lb: 'Teks di atas Primary' },
+    { k: 'secondary', lb: 'Secondary (Aksen Trust)' },
+    { k: 'secondary_text', lb: 'Teks di atas Secondary' },
+    { k: 'accent', lb: 'Accent (Badge & Border)' },
+    { k: 'bg', lb: 'Latar Halaman (bg)' },
+    { k: 'surface', lb: 'Permukaan Kartu (surface)' },
+    { k: 'text_main', lb: 'Warna Teks Utama (text_main)' },
+    { k: 'text_muted', lb: 'Warna Teks Sekunder (text_muted)' },
+    { k: 'price_text', lb: 'Warna Teks Harga (price_text)' }
+  ];
+
+  const STORE_THEME_PRESETS = [
+    { name: 'Royal Maroon (Default)', theme: Object.assign({}, DEFAULT_STORE_THEME) },
+    { name: 'Emerald Masjid', theme: { primary: '#065F46', primary_text: '#FDE68A', secondary: '#0F172A', secondary_text: '#FFFFFF', accent: '#F59E0B', bg: '#F0FDF4', surface: '#FFFFFF', text_main: '#0F172A', text_muted: '#475569', price_text: '#B45309' } },
+    { name: 'Ocean Navy', theme: { primary: '#0F2C59', primary_text: '#F8FAFC', secondary: '#1D4ED8', secondary_text: '#FFFFFF', accent: '#FACC15', bg: '#F1F5F9', surface: '#FFFFFF', text_main: '#0F172A', text_muted: '#64748B', price_text: '#EA580C' } },
+    { name: 'Warm Terracotta', theme: { primary: '#9A3412', primary_text: '#FEF3C7', secondary: '#78350F', secondary_text: '#FFFFFF', accent: '#F59E0B', bg: '#FFFBEB', surface: '#FFFFFF', text_main: '#1C1917', text_muted: '#78716C', price_text: '#B91C1C' } },
+    { name: 'Dark Luxury', theme: { primary: '#800000', primary_text: '#FFD700', secondary: '#1E293B', secondary_text: '#F8FAFC', accent: '#FFD700', bg: '#0F172A', surface: '#1E293B', text_main: '#F8FAFC', text_muted: '#94A3B8', price_text: '#FBBF24' } }
+  ];
+
+  function isHex6(v) {
+    return /^#[0-9A-Fa-f]{6}$/.test(String(v || '').trim());
+  }
+
+  function sanitizeThemeObj(raw) {
+    let parsed = raw;
+    if (typeof raw === 'string' && raw.trim()) {
+      try { parsed = JSON.parse(raw); } catch (e) { parsed = null; }
+    }
+    const out = {};
+    Object.keys(DEFAULT_STORE_THEME).forEach((k) => {
+      const val = parsed && parsed[k] !== undefined ? String(parsed[k]).trim() : '';
+      out[k] = isHex6(val) ? val.toUpperCase() : DEFAULT_STORE_THEME[k];
+    });
+    return out;
+  }
+
+  function hexLuminance(hex) {
+    const h = String(hex || '#FFFFFF').replace('#', '');
+    const rgb = [0, 2, 4].map((i) => {
+      const c = parseInt(h.slice(i, i + 2), 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  }
+
+  function calcContrastRatio(hex1, hex2) {
+    const l1 = hexLuminance(hex1);
+    const l2 = hexLuminance(hex2);
+    const hi = Math.max(l1, l2);
+    const lo = Math.min(l1, l2);
+    return Math.round(((hi + 0.05) / (lo + 0.05)) * 100) / 100;
+  }
+
+  function getActiveThemeDraft(ctx) {
+    if (!toolsState.themeDraft) {
+      toolsState.themeDraft = sanitizeThemeObj(ctx && ctx.config && ctx.config.STORE_THEME_CONFIG);
+    }
+    return toolsState.themeDraft;
+  }
+
+  function canPerm(ctx, p) {
+    if (global.I10Pos && typeof global.I10Pos.hasPerm === 'function') return global.I10Pos.hasPerm(p);
+    return ctx && Array.isArray(ctx.permissions) && ctx.permissions.indexOf(p) !== -1;
+  }
+
   function renderAdminPanel(ctx) {
-    if (ctx.role !== 'ADMIN') {
+    const allTabs = [
+      { id: 'catalog', label: 'CRUD Produk', icon: 'fa-box-open', perm: 'POS_CATALOG_COURIER' },
+      { id: 'restock', label: 'Restock HPP', icon: 'fa-cubes-stacked', perm: 'POS_CATALOG_COURIER' },
+      { id: 'calculator', label: 'Kalkulator HPP & BEP', icon: 'fa-calculator', perm: 'POS_FINANCE_BAROKAHAN' },
+      { id: 'banner', label: 'Banner Store', icon: 'fa-bullhorn', perm: 'POS_STORE_THEME_FLOW' },
+      { id: 'theme', label: 'Tema Store', icon: 'fa-palette', perm: 'POS_STORE_THEME_FLOW' },
+      { id: 'qris', label: 'Master QRIS', icon: 'fa-qrcode', perm: 'POS_STORE_THEME_FLOW' },
+      { id: 'staff', label: 'Staf, Barokahan & Audit', icon: 'fa-users-gear', perm: 'POS_FINANCE_BAROKAHAN' }
+    ];
+    const tabs = allTabs.filter((t) => canPerm(ctx, t.perm));
+
+    if (tabs.length === 0) {
       return `
         <div class="bg-white rounded-3xl p-8 text-center border border-rose-200 space-y-2">
           <i class="fas fa-lock text-3xl text-rose-600"></i>
-          <h3 class="text-base font-black text-slate-900">Akses Khusus Admin Usaha</h3>
-          <p class="text-xs text-slate-500">Login menggunakan PIN Admin untuk membuka CRUD Katalog, Weighted HPP, BEP, Master QRIS, dan Kelola Staf/Barokahan.</p>
+          <h3 class="text-base font-black text-slate-900">Akses Modul Admin Dikunci oleh RBAC MQ12</h3>
+          <p class="text-xs text-slate-500">Akun ini belum memiliki izin Katalog, Tema Store, maupun Keuangan/Barokahan di Pengaturan RBAC Pusat MQ12.</p>
         </div>`;
     }
 
-    const tabs = [
-      { id: 'catalog', label: 'CRUD Produk', icon: 'fa-box-open' },
-      { id: 'restock', label: 'Restock HPP', icon: 'fa-cubes-stacked' },
-      { id: 'calculator', label: 'Kalkulator HPP & BEP', icon: 'fa-calculator' },
-      { id: 'banner', label: 'Banner Store', icon: 'fa-bullhorn' },
-      { id: 'qris', label: 'Master QRIS', icon: 'fa-qrcode' },
-      { id: 'staff', label: 'Staf, Barokahan & Audit', icon: 'fa-users-gear' }
-    ];
+    if (!tabs.some((t) => t.id === toolsState.subTab)) {
+      toolsState.subTab = tabs[0].id;
+    }
 
     let bodyHtml = '';
     if (toolsState.subTab === 'catalog') bodyHtml = renderCatalogForm(ctx);
     else if (toolsState.subTab === 'restock') bodyHtml = renderRestockForm(ctx);
-    else if (toolsState.subTab === 'calculator') bodyHtml = renderCalculator();
+    else if (toolsState.subTab === 'calculator') bodyHtml = renderCalculator(ctx);
     else if (toolsState.subTab === 'banner') bodyHtml = renderBannerSettings(ctx);
+    else if (toolsState.subTab === 'theme') bodyHtml = renderStoreThemePanel(ctx);
     else if (toolsState.subTab === 'qris') bodyHtml = renderQrisUploader(ctx);
-    else bodyHtml = renderStaffAndBarokahanTab();
+    else bodyHtml = renderStaffAndBarokahanTab(ctx);
 
     return `
       <div class="space-y-4">
@@ -191,9 +280,11 @@
               </button>
             `).join('')}
           </div>
-          <button type="button" onclick="window.I10PosTools.syncAllFirebase()" class="px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#000080] text-xs font-black cursor-pointer">
-            <i class="fas fa-arrows-rotate mr-1"></i>Sync Firebase
-          </button>
+          ${canPerm(ctx, 'POS_CATALOG_COURIER') || canPerm(ctx, 'POS_STORE_THEME_FLOW') ? `
+            <button type="button" onclick="window.I10PosTools.syncAllFirebase()" class="px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#000080] text-xs font-black cursor-pointer">
+              <i class="fas fa-arrows-rotate mr-1"></i>Sync Firebase
+            </button>
+          ` : ''}
         </div>
         ${bodyHtml}
       </div>`;
@@ -332,9 +423,10 @@
       </form>`;
   }
 
-  function renderCalculator() {
+  function renderCalculator(ctx) {
     const f = toolsState.bepForm;
     const m = computeBepMetrics(f);
+    const canDeleteBep = Boolean(toolsState.allowDeleteBep && canPerm(ctx, 'POS_DELETE_SENSITIVE'));
 
     return `
       <div class="space-y-4">
@@ -392,7 +484,7 @@
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h4 class="text-sm font-black text-[#000080]">Daftar Simulasi BEP Tersimpan (${toolsState.bepList.length})</h4>
-              <div class="text-[10px] text-slate-500">Hapus simulasi: ${toolsState.allowDeleteBep ? '<span class="text-emerald-700 font-extrabold">Diizinkan (RBAC AKTIF)</span>' : '<span class="text-rose-600 font-extrabold">Dikunci (Aktifkan di Tab Staf &amp; Audit)</span>'}</div>
+              <div class="text-[10px] text-slate-500">Hapus simulasi: ${canDeleteBep ? '<span class="text-emerald-700 font-extrabold">Diizinkan (RBAC POS_DELETE_SENSITIVE AKTIF)</span>' : '<span class="text-rose-600 font-extrabold">Dikunci (Butuh izin POS_DELETE_SENSITIVE &amp; sakelar aktif)</span>'}</div>
             </div>
             <button type="button" onclick="window.I10PosTools.loadBepList()" class="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-extrabold cursor-pointer"><i class="fas fa-rotate mr-1"></i>Refresh</button>
           </div>
@@ -411,7 +503,7 @@
                     <td class="p-2.5 text-center whitespace-nowrap">
                       <button type="button" onclick="window.I10PosTools.previewBep('${esc(s.id_simulasi)}')" class="px-2 py-1 rounded-lg bg-blue-50 text-[#000080] text-[10px] font-extrabold cursor-pointer">Preview</button>
                       <button type="button" onclick="window.I10PosTools.editBep('${esc(s.id_simulasi)}')" class="px-2 py-1 rounded-lg bg-amber-100 text-amber-900 text-[10px] font-extrabold cursor-pointer ml-1">Edit</button>
-                      ${toolsState.allowDeleteBep ? `<button type="button" onclick="window.I10PosTools.deleteBep('${esc(s.id_simulasi)}')" class="px-2 py-1 rounded-lg bg-rose-100 text-rose-700 text-[10px] font-extrabold cursor-pointer ml-1">Hapus</button>` : ''}
+                      ${canDeleteBep ? `<button type="button" onclick="window.I10PosTools.deleteBep('${esc(s.id_simulasi)}')" class="px-2 py-1 rounded-lg bg-rose-100 text-rose-700 text-[10px] font-extrabold cursor-pointer ml-1">Hapus</button>` : ''}
                     </td>
                   </tr>
                 `).join('')}
@@ -476,6 +568,106 @@
       </div>`;
   }
 
+  function renderStoreThemePanel(ctx) {
+    const th = getActiveThemeDraft(ctx);
+    const ratio = calcContrastRatio(th.text_main, th.surface);
+    const lowContrast = ratio < 4.5;
+    return `
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <form onsubmit="window.I10PosTools.saveStoreTheme(event)" class="lg:col-span-7 bg-white rounded-3xl p-5 border border-slate-200 shadow-xs space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-black text-[#000080]"><i class="fas fa-palette text-[#800000] mr-1.5"></i>Kostumisasi Tema Penuh I10-Store</h3>
+              <p class="text-[11px] text-slate-500">Ubah seluruh warna etalase (<code>STORE_THEME_CONFIG</code>) secara real-time tanpa reload.</p>
+            </div>
+            <button type="button" onclick="window.I10PosTools.resetStoreTheme()" class="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-[11px] font-extrabold text-slate-700 cursor-pointer"><i class="fas fa-rotate-left mr-1"></i>Reset Default</button>
+          </div>
+
+          <!-- Preset Tema -->
+          <div class="space-y-1.5">
+            <div class="text-[11px] font-extrabold text-[#000080]">Preset Tema Cepat</div>
+            <div class="flex flex-wrap gap-1.5">
+              ${STORE_THEME_PRESETS.map((pr, idx) => `
+                <button type="button" onclick="window.I10PosTools.applyThemePreset(${idx})" class="px-2.5 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer">
+                  <span class="w-3.5 h-3.5 rounded-full border border-black/15" style="background:${pr.theme.primary}"></span>
+                  <span class="w-3.5 h-3.5 rounded-full border border-black/15 -ml-2" style="background:${pr.theme.accent}"></span>
+                  <span>${esc(pr.name)}</span>
+                </button>
+              `).join('')}
+            </div>
+          </div>
+
+          <!-- Peringatan Kontras Otomatis -->
+          ${lowContrast ? `
+            <div class="p-3 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-900 flex items-start gap-2">
+              <i class="fas fa-triangle-exclamation text-amber-600 mt-0.5"></i>
+              <div><strong>Peringatan Kontras Rendah (${ratio}:1)!</strong> Warna <code>text_main</code> (${esc(th.text_main)}) di atas <code>surface</code> (${esc(th.surface)}) di bawah standar keterbacaan WCAG 4.5:1. Pertimbangkan warna lebih kontras.</div>
+            </div>
+          ` : `
+            <div class="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] font-bold text-emerald-800">
+              <i class="fas fa-check-circle mr-1"></i>Kontras teks utama vs kartu sangat jelas (${ratio}:1 &ge; 4.5:1).
+            </div>
+          `}
+
+          <!-- 10 Variabel Warna -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            ${STORE_THEME_FIELDS.map((f) => `
+              <div class="p-2.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-1">
+                <label class="block text-[10px] font-extrabold text-slate-600">${esc(f.lb)}</label>
+                <div class="flex items-center gap-2">
+                  <input type="color" id="th-c-${f.k}" value="${esc(th[f.k])}" oninput="window.I10PosTools.setThemeColor('${f.k}', this.value)" class="w-9 h-8 rounded-lg border cursor-pointer shrink-0" />
+                  <input type="text" id="th-h-${f.k}" value="${esc(th[f.k])}" maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" onchange="window.I10PosTools.setThemeColor('${f.k}', this.value)" class="flex-1 px-2.5 py-1.5 rounded-xl bg-white border text-xs font-mono font-bold uppercase" />
+                </div>
+              </div>
+            `).join('')}
+          </div>
+
+          <button type="submit" ${toolsState.themeSaving ? 'disabled' : ''} class="w-full py-3 rounded-xl pos-grad text-[#FFD700] text-xs font-black border border-[#FFD700] shadow cursor-pointer">
+            <i class="fas ${toolsState.themeSaving ? 'fa-spinner fa-spin' : 'fa-cloud-arrow-up'} mr-1.5"></i>Simpan &amp; Terapkan ke Store
+          </button>
+        </form>
+
+        <!-- LIVE MINI PREVIEW CARD -->
+        <div class="lg:col-span-5 space-y-3">
+          <div class="bg-white rounded-3xl p-4 border border-slate-200 shadow-xs space-y-3 sticky top-24">
+            <div class="text-xs font-black text-[#000080]"><i class="fas fa-eye text-[#800000] mr-1.5"></i>Live Mini Preview I10-Store</div>
+            <div class="rounded-2xl overflow-hidden border border-slate-300 shadow-md" style="background:${th.bg}">
+              <!-- Mini Header -->
+              <div class="p-3 flex items-center justify-between" style="background:${th.primary};color:${th.primary_text};border-bottom:2px solid ${th.accent}">
+                <div class="font-black text-xs">I10 Store MQ12</div>
+                <span class="px-2 py-0.5 rounded-lg text-[10px] font-black" style="background:${th.accent};color:${th.secondary}">Keranjang (2)</span>
+              </div>
+              <!-- Mini Product Card -->
+              <div class="p-3 grid grid-cols-2 gap-2.5">
+                <div class="rounded-xl overflow-hidden shadow-xs border border-black/5" style="background:${th.surface}">
+                  <div class="h-20 flex items-center justify-center font-black text-xs" style="background:linear-gradient(135deg,${th.primary},${th.secondary});color:${th.accent}">F&amp;B</div>
+                  <div class="p-2 space-y-1">
+                    <div class="text-[11px] font-extrabold leading-tight" style="color:${th.text_main}">Nasi Kebuli Spesial MQ12</div>
+                    <div class="text-xs font-black" style="color:${th.price_text}">Rp 25.000</div>
+                    <div class="text-[9px] font-semibold" style="color:${th.text_muted}">&#11088; 4.9 (24) &bull; Terjual 85 porsi</div>
+                    <div class="pt-1">
+                      <span class="block text-center py-1 rounded-lg text-[10px] font-black" style="background:${th.primary};color:${th.primary_text}">+ Keranjang</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="rounded-xl overflow-hidden shadow-xs border border-black/5" style="background:${th.surface}">
+                  <div class="h-20 flex items-center justify-center font-black text-xs" style="background:linear-gradient(135deg,${th.secondary},${th.primary});color:${th.accent}">FASHION</div>
+                  <div class="p-2 space-y-1">
+                    <div class="text-[11px] font-extrabold leading-tight" style="color:${th.text_main}">Koko Premium Lengan Panjang</div>
+                    <div class="text-xs font-black" style="color:${th.price_text}">Rp 145.000</div>
+                    <div class="text-[9px] font-semibold" style="color:${th.text_muted}">Pilih Varian &bull; 300 gr</div>
+                    <div class="pt-1">
+                      <span class="block text-center py-1 rounded-lg text-[10px] font-black" style="background:${th.secondary};color:${th.secondary_text}">Pilih Varian</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>`;
+  }
+
   function renderQrisUploader(ctx) {
     const activePayload = toolsState.decodedQrisPayload || (ctx.config && ctx.config.MASTER_QRIS_PAYLOAD) || '';
     return `
@@ -495,9 +687,10 @@
       </div>`;
   }
 
-  function renderStaffAndBarokahanTab() {
+  function renderStaffAndBarokahanTab(ctx) {
     const bp = toolsState.barokahanPreview;
     const bf = toolsState.barokahanForm;
+    const canDelSens = canPerm(ctx, 'POS_DELETE_SENSITIVE');
     return `
       <div class="space-y-4">
         <!-- 1. MANAJEMEN STAF & SAKELAR RBAC HAPUS BEP -->
@@ -523,13 +716,13 @@
             </div>
 
             <!-- Sakelar RBAC ALLOW_DELETE_BEP -->
-            <div class="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
+            <div class="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 ${canDelSens ? '' : 'opacity-50'}">
               <div>
                 <div class="text-xs font-extrabold text-[#000080]">Izinkan Hapus Riwayat BEP</div>
-                <div class="text-[10px] text-slate-500">Sakelar RBAC <code>ALLOW_DELETE_BEP</code> (Khusus Admin)</div>
+                <div class="text-[10px] text-slate-500">Sakelar RBAC <code>ALLOW_DELETE_BEP</code> ${canDelSens ? '(Izin POS_DELETE_SENSITIVE aktif)' : '(Dikunci oleh RBAC MQ12)'}</div>
               </div>
-              <label class="inline-flex items-center cursor-pointer">
-                <input type="checkbox" class="sr-only" ${toolsState.allowDeleteBep ? 'checked' : ''} onchange="window.I10PosTools.toggleAllowDeleteBep(this.checked)" />
+              <label class="inline-flex items-center ${canDelSens ? 'cursor-pointer' : 'cursor-not-allowed'}">
+                <input type="checkbox" class="sr-only" ${toolsState.allowDeleteBep ? 'checked' : ''} ${canDelSens ? '' : 'disabled'} onchange="window.I10PosTools.toggleAllowDeleteBep(this.checked)" />
                 <span class="w-11 h-6 rounded-full px-0.5 flex items-center ${toolsState.allowDeleteBep ? 'bg-[#800000] justify-end' : 'bg-slate-300 justify-start'}"><span class="w-5 h-5 rounded-full bg-white shadow"></span></span>
               </label>
             </div>
@@ -892,6 +1085,55 @@
     toolsState.bannerSaving = false; global.I10Pos.render();
   }
 
+  function setThemeColor(key, rawVal) {
+    const val = String(rawVal || '').trim().toUpperCase();
+    if (!isHex6(val)) {
+      global.I10Pos.toast('Kode warna harus berformat #RRGGBB (contoh: #800000).', 'warning');
+      return;
+    }
+    const th = getActiveThemeDraft(global.I10Pos.getState());
+    th[key] = val;
+    global.I10Pos.render();
+  }
+
+  function applyThemePreset(idx) {
+    const pr = STORE_THEME_PRESETS[Number(idx)];
+    if (!pr) return;
+    toolsState.themeDraft = Object.assign({}, pr.theme);
+    global.I10Pos.toast(`Preset "${pr.name}" dimuat (klik Simpan untuk menerapkan).`, 'info');
+    global.I10Pos.render();
+  }
+
+  function resetStoreTheme() {
+    toolsState.themeDraft = Object.assign({}, DEFAULT_STORE_THEME);
+    global.I10Pos.toast('Warna dikembalikan ke Default Royal Maroon (klik Simpan untuk menerapkan).', 'info');
+    global.I10Pos.render();
+  }
+
+  async function saveStoreTheme(ev) {
+    if (ev && ev.preventDefault) ev.preventDefault();
+    const th = sanitizeThemeObj(getActiveThemeDraft(global.I10Pos.getState()));
+    toolsState.themeDraft = th;
+    toolsState.themeSaving = true;
+    global.I10Pos.render();
+    try {
+      const res = await global.I10Pos.apiPost({
+        action: 'saveMasterConfig',
+        pin: global.I10Pos.getPin(),
+        configs: {
+          STORE_THEME_CONFIG: JSON.stringify(th),
+          THEME_PALETTE: JSON.stringify({ primary: th.primary, secondary: th.secondary, accent: th.accent })
+        },
+        updated_by: 'ADMIN_POS'
+      });
+      global.I10Pos.toast(`Tema Penuh Store tersimpan (v${res.config_version || ''}) & langsung diterapkan!`, 'success');
+    } catch (e) {
+      global.I10Pos.toast(e.message || 'Gagal menyimpan tema Store.', 'error');
+    }
+    toolsState.themeSaving = false;
+    global.I10Pos.render();
+  }
+
   async function saveMasterQris() {
     const ta = document.getElementById('qris-payload-textarea');
     const payload = ta ? ta.value.trim() : toolsState.decodedQrisPayload;
@@ -1053,8 +1295,12 @@
     previewBep,
     editBep,
     deleteBep,
-    // Banner Store & QRIS
+    // Banner Store, Tema Penuh & QRIS
     saveHeroBanner,
+    setThemeColor,
+    applyThemePreset,
+    resetStoreTheme,
+    saveStoreTheme,
     decodeQrisImage,
     saveMasterQris,
     // Staff, Barokahan & RBAC
