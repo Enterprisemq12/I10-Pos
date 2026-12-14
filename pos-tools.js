@@ -68,6 +68,7 @@
     decodedQrisPayload: '',
     qrisDecodeStatus: '',
     qrisSaving: false,
+    bannerSaving: false,
     // Staff, Barokahan, Pemilik, Audit Log
     staffList: [],
     auditLogs: [],
@@ -167,6 +168,7 @@
       { id: 'catalog', label: 'CRUD Produk', icon: 'fa-box-open' },
       { id: 'restock', label: 'Restock HPP', icon: 'fa-cubes-stacked' },
       { id: 'calculator', label: 'Kalkulator HPP & BEP', icon: 'fa-calculator' },
+      { id: 'banner', label: 'Banner Store', icon: 'fa-bullhorn' },
       { id: 'qris', label: 'Master QRIS', icon: 'fa-qrcode' },
       { id: 'staff', label: 'Staf, Barokahan & Audit', icon: 'fa-users-gear' }
     ];
@@ -175,6 +177,7 @@
     if (toolsState.subTab === 'catalog') bodyHtml = renderCatalogForm(ctx);
     else if (toolsState.subTab === 'restock') bodyHtml = renderRestockForm(ctx);
     else if (toolsState.subTab === 'calculator') bodyHtml = renderCalculator();
+    else if (toolsState.subTab === 'banner') bodyHtml = renderBannerSettings(ctx);
     else if (toolsState.subTab === 'qris') bodyHtml = renderQrisUploader(ctx);
     else bodyHtml = renderStaffAndBarokahanTab();
 
@@ -416,6 +419,60 @@
             </table>
           </div>
         </div>
+      </div>`;
+  }
+
+  function renderBannerSettings(ctx) {
+    const cfg = (ctx && ctx.config) || {};
+    const text = cfg.ANNOUNCEMENT_BANNER || 'Selamat datang di Ekosistem Usaha & POS MQ12!';
+    const hours = cfg.JAM_OPERASIONAL || '08:00 - 21:00 WIB';
+    const status = String(cfg.STATUS_TOKO || 'BUKA').toUpperCase();
+    const imgUrl = String(cfg.HERO_BANNER_IMAGE_URL || '').trim();
+    return `
+      <div class="max-w-2xl bg-white rounded-3xl p-5 border border-slate-200 shadow-xs space-y-4">
+        <div>
+          <h3 class="text-sm font-black text-[#000080]"><i class="fas fa-bullhorn text-[#800000] mr-1.5"></i>Pengaturan Hero Promo Banner I10-Store</h3>
+          <p class="text-[11px] text-slate-500 mt-0.5">Perubahan langsung tersinkron ke Firebase <code>/usaha_mq12/public/config</code> dan tampil realtime di etalase I10-Store.</p>
+        </div>
+
+        <!-- Live Preview Mini -->
+        <div class="rounded-2xl p-4 text-white pos-grad border-b-2 border-[#FFD700] relative overflow-hidden">
+          ${imgUrl ? `<img src="${esc(imgUrl)}" alt="Preview Banner" onerror="this.remove()" class="absolute inset-0 w-full h-full object-cover opacity-30 pointer-events-none" />` : ''}
+          <div class="relative z-10 space-y-1">
+            <div class="flex items-center gap-1.5">
+              <span class="px-2 py-0.5 rounded-full bg-[#FFD700] text-[#000080] text-[9px] font-black">PREVIEW HERO BANNER</span>
+              <span class="px-2 py-0.5 rounded-full text-[9px] font-black ${status === 'BUKA' ? 'bg-emerald-500/30 text-emerald-100' : 'bg-rose-500/40 text-rose-100'}">${esc(status)}</span>
+            </div>
+            <div class="text-sm font-black">${esc(text)}</div>
+            <div class="text-[11px] text-amber-100/90"><i class="fas fa-clock text-[#FFD700] mr-1"></i>${esc(hours)}</div>
+          </div>
+        </div>
+
+        <form onsubmit="window.I10PosTools.saveHeroBanner(event)" class="space-y-3">
+          <div>
+            <label class="block text-[11px] font-extrabold text-[#000080] mb-1">Teks Promo Utama (ANNOUNCEMENT_BANNER) *</label>
+            <input type="text" id="pos-bn-text" required value="${esc(text)}" placeholder="Contoh: Promo Spesial Jumat Berkah! Diskon F&B..." class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-[11px] font-extrabold text-[#000080] mb-1">Jam Operasional (JAM_OPERASIONAL)</label>
+              <input type="text" id="pos-bn-hours" value="${esc(hours)}" placeholder="08:00 - 21:00 WIB" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+            </div>
+            <div>
+              <label class="block text-[11px] font-extrabold text-[#000080] mb-1">Status Toko (STATUS_TOKO)</label>
+              <select id="pos-bn-status" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold">
+                ${['BUKA', 'TUTUP', 'LIBUR'].map((sv) => `<option value="${sv}" ${status === sv ? 'selected' : ''}>${sv}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+          <div>
+            <label class="block text-[11px] font-extrabold text-[#000080] mb-1">URL Gambar Latar Banner Promo (Opsional)</label>
+            <input type="url" id="pos-bn-img" value="${esc(imgUrl)}" placeholder="https://... (kosongkan untuk gradien Royal Maroon-Navy)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+          </div>
+          <button type="submit" ${toolsState.bannerSaving ? 'disabled' : ''} class="w-full py-3 rounded-xl pos-grad text-[#FFD700] text-xs font-black border border-[#FFD700] shadow cursor-pointer">
+            <i class="fas ${toolsState.bannerSaving ? 'fa-spinner fa-spin' : 'fa-cloud-arrow-up'} mr-1.5"></i>Simpan &amp; Terapkan ke I10-Store
+          </button>
+        </form>
       </div>`;
   }
 
@@ -807,6 +864,34 @@
     reader.readAsDataURL(file);
   }
 
+  async function saveHeroBanner(ev) {
+    if (ev && ev.preventDefault) ev.preventDefault();
+    const g = (id) => String(((document.getElementById(id) || {}).value) || '').trim();
+    const text = g('pos-bn-text');
+    const hours = g('pos-bn-hours') || '08:00 - 21:00 WIB';
+    const status = (g('pos-bn-status') || 'BUKA').toUpperCase();
+    const imgUrl = g('pos-bn-img');
+    if (!text) { global.I10Pos.toast('Teks Promo Banner tidak boleh kosong.', 'warning'); return; }
+    toolsState.bannerSaving = true; global.I10Pos.render();
+    try {
+      const res = await global.I10Pos.apiPost({
+        action: 'saveMasterConfig',
+        pin: global.I10Pos.getPin(),
+        configs: {
+          ANNOUNCEMENT_BANNER: text,
+          JAM_OPERASIONAL: hours,
+          STATUS_TOKO: status,
+          HERO_BANNER_IMAGE_URL: imgUrl
+        },
+        updated_by: 'ADMIN_POS'
+      });
+      global.I10Pos.toast(`Hero Promo Banner tersimpan (v${res.config_version || ''}) & diterapkan ke I10-Store!`, 'success');
+    } catch (e) {
+      global.I10Pos.toast(e.message || 'Gagal menyimpan Hero Promo Banner.', 'error');
+    }
+    toolsState.bannerSaving = false; global.I10Pos.render();
+  }
+
   async function saveMasterQris() {
     const ta = document.getElementById('qris-payload-textarea');
     const payload = ta ? ta.value.trim() : toolsState.decodedQrisPayload;
@@ -968,7 +1053,8 @@
     previewBep,
     editBep,
     deleteBep,
-    // QRIS
+    // Banner Store & QRIS
+    saveHeroBanner,
     decodeQrisImage,
     saveMasterQris,
     // Staff, Barokahan & RBAC
