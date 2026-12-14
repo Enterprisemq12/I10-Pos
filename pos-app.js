@@ -89,6 +89,17 @@
     return String(s == null ? '' : s)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
+  function getCategoryDisplayName(slug) {
+    const raw = String(slug == null ? '' : slug).trim();
+    const low = raw.toLowerCase();
+    if (!low || low === 'all' || low === 'semua' || low === 'semua kategori') return 'Semua';
+    if (low === 'fnb' || low === 'f&b' || low.indexOf('kuliner') !== -1 || low.indexOf('makan') !== -1) return 'Makanan';
+    if (low === 'fashion' || low.indexOf('busana') !== -1 || low.indexOf('pakaian') !== -1) return 'Fashion';
+    if (low === 'jasa' || low.indexOf('service') !== -1 || low.indexOf('layanan') !== -1) return 'Jasa';
+    if (low === 'digital' || low.indexOf('digital') !== -1 || low.indexOf('ppob') !== -1) return 'Produk Digital';
+    return raw;
+  }
+  global.getCategoryDisplayName = getCategoryDisplayName;
   function formatRupiah(n) {
     return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(Math.round(Number(n) || 0));
   }
@@ -781,7 +792,7 @@
                 <div class="flex items-start justify-between gap-2">
                   <div>
                     <div class="text-xs font-mono font-black text-[#000080]">${esc(ord.order_id)}</div>
-                    <div class="text-xs font-extrabold text-slate-800">${esc(ord.customer_nama)} &bull; <span class="text-slate-500">${esc(ord.kategori_order)}</span></div>
+                    <div class="text-xs font-extrabold text-slate-800">${esc(ord.customer_nama)} &bull; <span class="text-slate-500">${esc(getCategoryDisplayName(ord.kategori_order))}</span></div>
                     <div class="text-[11px] text-slate-500">${esc(ord.metode_pengiriman)} ${esc(ord.kurir_nama || '')} ${esc(ord.kurir_layanan || '')}</div>
                   </div>
                   <span class="px-2.5 py-1 rounded-full text-[10px] font-black ${ord.status_order === 'Menunggu Verifikasi' ? 'bg-amber-400 text-[#000080]' : (ord.status_order === 'Bukti Ditolak' ? 'bg-rose-600 text-white' : 'pos-grad text-[#FFD700]')}">${esc(ord.status_order)}</span>
@@ -830,14 +841,14 @@
           <div class="bg-white rounded-2xl p-3 border border-slate-200 flex flex-wrap gap-2">
             <input type="search" value="${esc(state.posSearch)}" oninput="window.I10Pos.setPosSearch(this.value)" placeholder="Cari nama produk / scan barcode..." class="flex-1 min-w-[180px] px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
             <div class="flex gap-1 overflow-x-auto no-scrollbar">
-              ${['ALL', ...CHAT_CATS].map((c) => `<button type="button" onclick="window.I10Pos.setPosCat('${esc(c)}')" class="px-3 py-1.5 rounded-xl text-[11px] font-extrabold cursor-pointer ${state.posCat === c ? 'pos-grad text-[#FFD700]' : 'bg-slate-100 text-slate-700'}">${esc(c)}</button>`).join('')}
+              ${['ALL', ...CHAT_CATS].map((c) => `<button type="button" onclick="window.I10Pos.setPosCat('${esc(c)}')" class="px-3 py-1.5 rounded-xl text-[11px] font-extrabold cursor-pointer ${state.posCat === c ? 'pos-grad text-[#FFD700]' : 'bg-slate-100 text-slate-700'}">${esc(getCategoryDisplayName(c))}</button>`).join('')}
             </div>
           </div>
 
           <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 max-h-[65vh] overflow-y-auto pr-0.5">
             ${skus.map((s) => `
               <button type="button" ${s.stok_tersedia <= 0 ? 'disabled' : ''} onclick="window.I10Pos.addPosItem('${esc(s.sku_id)}')" class="text-left bg-white rounded-2xl p-3 border border-slate-200 hover:border-[#800000] shadow-xs transition-all cursor-pointer ${s.stok_tersedia <= 0 ? 'opacity-45' : ''}">
-                <div class="text-[10px] font-extrabold text-[#000080]">${esc(s.kategori)} &bull; Stok ${s.stok_tersedia}</div>
+                <div class="text-[10px] font-extrabold text-[#000080]">${esc(getCategoryDisplayName(s.kategori))} &bull; Stok ${s.stok_tersedia}</div>
                 <div class="text-xs font-black text-slate-900 mt-0.5 line-clamp-2">${esc(s.nama_produk)}</div>
                 <div class="text-[10px] text-slate-500">${esc(s.nama_varian)}</div>
                 <div class="text-sm font-black text-[#800000] mt-1.5">${esc(rp(s.harga_jual))}</div>
@@ -961,7 +972,7 @@
             const act = activeThread && activeThread.wa === t.wa && activeThread.cat === t.cat;
             return `<button type="button" onclick="window.I10Pos.selectChatThread('${esc(t.cat)}','${esc(t.wa)}')" class="w-full text-left p-2.5 rounded-2xl border cursor-pointer ${act ? 'pos-grad text-white border-[#FFD700]' : 'bg-slate-50 hover:bg-slate-100 border-slate-200'}">
               <div class="flex items-center justify-between gap-1">
-                <span class="text-[10px] font-black ${act ? 'text-[#FFD700]' : 'text-[#800000]'}">${esc(t.cat)}</span>
+                <span class="text-[10px] font-black ${act ? 'text-[#FFD700]' : 'text-[#800000]'}">${esc(getCategoryDisplayName(t.cat))}</span>
                 ${t.unread ? '<span class="w-2 h-2 rounded-full bg-emerald-400"></span>' : ''}
               </div>
               <div class="text-xs font-extrabold truncate">${esc(t.nama)}</div>
@@ -973,7 +984,7 @@
         <div class="md:col-span-8 flex flex-col justify-between bg-slate-50">
           ${activeThread ? `
             <div class="p-3 bg-white border-b border-slate-200 flex items-center justify-between">
-              <div><div class="text-xs font-black text-[#000080]">${esc(activeThread.nama)} (${esc(activeThread.cat)})</div><div class="text-[10px] text-slate-500 font-mono">+${esc(activeThread.wa)}</div></div>
+              <div><div class="text-xs font-black text-[#000080]">${esc(activeThread.nama)} (${esc(getCategoryDisplayName(activeThread.cat))})</div><div class="text-[10px] text-slate-500 font-mono">+${esc(activeThread.wa)}</div></div>
               <a href="https://wa.me/${esc(activeThread.wa)}" target="_blank" rel="noopener" class="px-3 py-1 rounded-xl bg-green-600 text-white text-[11px] font-extrabold"><i class="fab fa-whatsapp mr-1"></i>WA</a>
             </div>
             <div id="pos-chat-scroll" class="flex-1 p-4 space-y-2 overflow-y-auto max-h-[48vh]">

@@ -86,6 +86,9 @@
     return String(s == null ? '' : s)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
+  function catDisp(slug) {
+    return typeof global.getCategoryDisplayName === 'function' ? global.getCategoryDisplayName(slug) : String(slug || '');
+  }
   function rp(v) {
     return typeof global.formatRupiah === 'function'
       ? global.formatRupiah(v)
@@ -307,7 +310,7 @@
             <div>
               <label class="block text-[10px] font-bold text-slate-500 mb-0.5">Kategori *</label>
               <select id="adm-kat" onchange="window.I10PosTools.onProdCategoryChange(this.value)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-extrabold">
-                ${['F&B', 'Fashion', 'Jasa', 'Produk Digital'].map((k) => `<option value="${esc(k)}" ${pf.kategori === k ? 'selected' : ''}>${esc(k)}</option>`).join('')}
+                ${['F&B', 'Fashion', 'Jasa', 'Produk Digital'].map((k) => `<option value="${esc(k)}" ${pf.kategori === k ? 'selected' : ''}>${esc(catDisp(k))}</option>`).join('')}
               </select>
             </div>
             <div>
@@ -333,7 +336,7 @@
                 <input type="number" id="adm-berat" min="0" value="${pf.berat_gram}" oninput="window.I10PosTools.setProdField('berat_gram', Number(this.value)||0)" class="w-full px-2.5 py-1.5 rounded-xl bg-white border border-indigo-200 text-xs font-bold" />
               </div>
             </div>
-          ` : `<div class="text-[10px] font-bold text-slate-500 bg-slate-50 rounded-xl px-3 py-1.5 border border-slate-200"><i class="fas fa-wand-magic-sparkles text-[#800000] mr-1"></i>Mode adaptif ${esc(pf.kategori)}: SKU otomatis <code class="font-mono">${esc(pf.sku_id)}</code> (Berat &amp; Varian disembunyikan).</div>`}
+          ` : `<div class="text-[10px] font-bold text-slate-500 bg-slate-50 rounded-xl px-3 py-1.5 border border-slate-200"><i class="fas fa-wand-magic-sparkles text-[#800000] mr-1"></i>Mode adaptif ${esc(catDisp(pf.kategori))}: SKU otomatis <code class="font-mono">${esc(pf.sku_id)}</code> (Berat &amp; Varian disembunyikan).</div>`}
 
           <div class="grid grid-cols-2 gap-2">
             <div><label class="block text-[10px] font-bold text-slate-500 mb-0.5">Harga Jual *</label>${rpInput('adm-harga', pf.harga_jual, { oninput: "window.I10PosTools.setProdField('harga_jual', window.parseRupiah(this.value))" })}</div>
@@ -439,7 +442,7 @@
 
             <div class="grid grid-cols-3 gap-2">
               <select onchange="window.I10PosTools.setBepField('kategori', this.value)" class="px-2.5 py-2 rounded-xl bg-slate-50 border text-xs font-bold">
-                ${['F&B', 'Fashion', 'Jasa', 'Produk Digital'].map((k) => `<option value="${esc(k)}" ${f.kategori === k ? 'selected' : ''}>${esc(k)}</option>`).join('')}
+                ${['F&B', 'Fashion', 'Jasa', 'Produk Digital'].map((k) => `<option value="${esc(k)}" ${f.kategori === k ? 'selected' : ''}>${esc(catDisp(k))}</option>`).join('')}
               </select>
               <input type="text" required value="${esc(f.nama_produk_simulasi)}" oninput="window.I10PosTools.setBepFieldSilent('nama_produk_simulasi', this.value)" placeholder="Nama Produk Simulasi *" class="col-span-2 px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
             </div>
@@ -496,7 +499,7 @@
               <tbody>
                 ${toolsState.bepList.length === 0 ? '<tr><td colspan="5" class="p-6 text-center text-slate-400 font-bold">Belum ada simulasi BEP tersimpan.</td></tr>' : toolsState.bepList.map((s) => `
                   <tr class="border-b border-slate-100 hover:bg-slate-50">
-                    <td class="p-2.5"><div class="font-extrabold text-slate-900">${esc(s.nama_produk_simulasi)}</div><div class="text-[10px] text-slate-500">${esc(s.kategori)} &bull; ${esc(s.tanggal_wib || '')}</div></td>
+                    <td class="p-2.5"><div class="font-extrabold text-slate-900">${esc(s.nama_produk_simulasi)}</div><div class="text-[10px] text-slate-500">${esc(catDisp(s.kategori))} &bull; ${esc(s.tanggal_wib || '')}</div></td>
                     <td class="p-2.5 text-right"><div class="font-bold text-[#000080]">${esc(rp(s.hpp_total_unit))}</div><div class="text-[10px] text-slate-500">Jual ${esc(rp(s.harga_jual_unit))}</div></td>
                     <td class="p-2.5 text-right"><div class="font-black text-[#800000]">${Number(s.bep_unit || 0).toLocaleString('id-ID')} unit</div><div class="text-[10px] font-bold">${esc(rp(s.bep_rupiah))}</div></td>
                     <td class="p-2.5 text-right"><div class="font-extrabold text-amber-700">${Number(s.target_harian_unit || 0).toLocaleString('id-ID')} unit/hr</div><div class="text-[10px] font-bold">${esc(rp(s.target_harian_rupiah))}/hr</div></td>
@@ -543,7 +546,7 @@
         <form onsubmit="window.I10PosTools.saveHeroBanner(event)" class="space-y-3">
           <div>
             <label class="block text-[11px] font-extrabold text-[#000080] mb-1">Teks Promo Utama (ANNOUNCEMENT_BANNER) *</label>
-            <input type="text" id="pos-bn-text" required value="${esc(text)}" placeholder="Contoh: Promo Spesial Jumat Berkah! Diskon F&B..." class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
+            <input type="text" id="pos-bn-text" required value="${esc(text)}" placeholder="Contoh: Promo Spesial Jumat Berkah! Diskon Makanan..." class="w-full px-3 py-2 rounded-xl bg-slate-50 border text-xs font-bold" />
           </div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -640,7 +643,7 @@
               <!-- Mini Product Card -->
               <div class="p-3 grid grid-cols-2 gap-2.5">
                 <div class="rounded-xl overflow-hidden shadow-xs border border-black/5" style="background:${th.surface}">
-                  <div class="h-20 flex items-center justify-center font-black text-xs" style="background:linear-gradient(135deg,${th.primary},${th.secondary});color:${th.accent}">F&amp;B</div>
+                  <div class="h-20 flex items-center justify-center font-black text-xs" style="background:linear-gradient(135deg,${th.primary},${th.secondary});color:${th.accent}">MAKANAN</div>
                   <div class="p-2 space-y-1">
                     <div class="text-[11px] font-extrabold leading-tight" style="color:${th.text_main}">Nasi Kebuli Spesial MQ12</div>
                     <div class="text-xs font-black" style="color:${th.price_text}">Rp 25.000</div>
